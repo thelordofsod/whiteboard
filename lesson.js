@@ -1,0 +1,1133 @@
+/* lesson.js — runs an HTML lesson deck. See PLAN.md.
+   Stage 1: fixed 1600×1000 stage, scaling, slide navigation.
+   Stage 2: toolbar, pen, first-contact-only, ink per slide with undo/redo.
+   Stage 3: ink saved to the laptop (IndexedDB) per lesson, ⋯ menu, clear slide / clear all, save as picture.
+   Stage 4: highlighter, eraser, select/lasso, Group mode, text boxes.
+   Stage 5: whiteboard slides — infinite canvas, Hand, zoom, Home, Fit all, templates, pop-up New whiteboard. */
+(function () {
+  'use strict';
+  var W = 1600, H = 1000;
+  var WHEEL_GAP = 400;   // ms the wheel must be still before it can change slide again
+  var LONG_PRESS = 500;  // ms holding Undo before it does Redo
+  var MIN_STEP = 3;      // screen-stage px; closer touch points are dropped to remove jitter. Raise for smoother, lower for more detail.
+  var SAVE_DELAY = 500;  // ms after the last change before ink is written to storage
+  var ERASE_R = 16;      // eraser radius, stage px
+  var GRAB = 40;         // how close (stage px) a touch must be to a handle
+  var HL_SIZE = 30, HL_ALPHA = 0.4;
+  var TEXT_SIZE = 64;    // default text size, stage px
+  var ZOOM_STEP = 1.25, ZOOM_MIN = 0.1, ZOOM_MAX = 8;
+  var GRID = 50;         // grid template square size
+  var LINE_SET = 180;    // handwriting-lines template: one set of lines every 180px
+  var LINE_GAP = 100;    // lines template: plain ruled lines this far apart
+  var ZOOM_MS = 300;     // how long zoom, Home and Fit all take to glide
+  var BTN = 48;          // toolbar button size, px (chosen on the board; the plan first said 64)
+  var COLOURS = ['#000000', '#1f5fd6', '#d62828', '#2a9d3a', '#f08c00', '#7b2cbf', '#ffffff'];
+  var BOARDS = [['#ffffff', 'White'], ['#fbf6e9', 'Cream'], ['#eaf3fb', 'Pale blue'], ['#edf7ec', 'Pale green'],
+                ['#2f4f3a', 'Chalkboard'], ['#1f2328', 'Blackboard']];
+  var DARK_BOARDS = ['#2f4f3a', '#1f2328']; // on these, lines turn pale and black pen switches to white
+  var SIZES = [4, 8, 16]; // pen thickness in stage pixels
+  var HL_COLOURS = ['#ffe600', '#4be04b', '#ff5fc8'];
+  var FONTS = {
+    sans: '"Segoe UI", Arial, sans-serif',
+    serif: 'Georgia, "Times New Roman", serif',
+    rounded: '"Arial Rounded MT Bold", "Comic Sans MS", sans-serif'
+  };
+  // Template objects, placed once and movable. Drawn in their own units, then scaled by the item's s,
+  // in the stroke/fill colour drawObj sets (dark, or pale on a dark board).
+  var OBJECTS = {
+    'ten-frame': { w: 600, h: 240, draw: function (c) {
+      c.lineWidth = 6;
+      for (var r = 0; r < 2; r++) for (var k = 0; k < 5; k++) c.strokeRect(k * 120, r * 120, 120, 120);
+    } },
+    'number-line': { w: 1300, h: 150, draw: function (c) {
+      c.lineWidth = 5;
+      c.beginPath();
+      c.moveTo(20, 50); c.lineTo(1280, 50);
+      c.moveTo(42, 34); c.lineTo(20, 50); c.lineTo(42, 66);
+      c.moveTo(1258, 34); c.lineTo(1280, 50); c.lineTo(1258, 66);
+      for (var i = 0; i <= 10; i++) { c.moveTo(50 + i * 120, 28); c.lineTo(50 + i * 120, 72); }
+      c.stroke();
+      c.font = '44px ' + FONTS.sans; c.textAlign = 'center'; c.textBaseline = 'top';
+      for (i = 0; i <= 10; i++) c.fillText(i, 50 + i * 120, 84);
+    } },
+    'hundred-chart': { w: 700, h: 700, draw: function (c) {
+      c.lineWidth = 3;
+      c.font = '30px ' + FONTS.sans; c.textAlign = 'center'; c.textBaseline = 'middle';
+      for (var n = 0; n < 100; n++) {
+        var x = n % 10 * 70, y = Math.floor(n / 10) * 70;
+        c.strokeRect(x, y, 70, 70);
+        c.fillText(n + 1, x + 35, y + 37);
+      }
+    } }
+  };
+  var LESSON = document.documentElement.getAttribute('data-lesson') || location.pathname;
+
+  var css = document.createElement('style');
+  css.textContent =
+    'html,body{margin:0;height:100%;overflow:hidden;background:#000}' +
+    '.lj-stage{position:absolute;left:0;top:0;width:' + W + 'px;height:' + H + 'px;transform-origin:0 0;overflow:hidden;background:#fff}' +
+    '.lj-stage>.slide{position:absolute;inset:0;width:' + W + 'px;height:' + H + 'px;box-sizing:border-box;margin:0}' +
+    '.lj-stage>.slide:not(.lj-current){display:none!important}' +
+    '.lj-stage.lj-inking{touch-action:none;user-select:none;-webkit-user-select:none}' +
+    '.lj-ink,.lj-texts{position:absolute;left:0;top:0;width:' + W + 'px;height:' + H + 'px;pointer-events:none;z-index:2147483000;transform-origin:0 0}' +
+    '.lj-text{position:absolute;white-space:pre;line-height:1.2;margin:0;padding:0;outline:none;min-width:8px;user-select:text;-webkit-user-select:text}' +
+    '.lj-text.lj-editing{pointer-events:auto;outline:3px dashed #2f6fe0;outline-offset:6px}' +
+    '.lj-stage.lj-texting{cursor:text}' +
+    '.lj-stage.lj-panning{cursor:grab}' +
+    // Toolbar: white capsules with a soft shadow ("design C" from ui-options.html).
+    '.lj-bar{position:fixed;left:16px;bottom:16px;display:flex;flex-direction:column;align-items:flex-start;gap:10px;z-index:2147483001;' +
+    'pointer-events:none;--b:' + BTN + 'px;font-family:"Segoe UI",system-ui,sans-serif;color:#1c1c1e}' +
+    '.lj-bar *{box-sizing:border-box}' +
+    '.lj-bar.lj-right{left:auto;right:16px;align-items:flex-end}' +
+    '.lj-bar:not(.lj-board) [data-wb],.lj-bar:not(.lj-popup) [data-popup]{display:none!important}' +
+    '.lj-cap,.lj-pop{pointer-events:auto;background:#fff;box-shadow:0 8px 28px rgba(0,0,0,.18),0 0 0 1px rgba(0,0,0,.05)}' +
+    '.lj-cap{display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:calc(var(--b) / 2 + 6px)}' +
+    '.lj-tools{display:none}.lj-open .lj-tools{display:flex}' +
+    '.lj-nav{flex-direction:row}.lj-bar:not(.lj-open) .lj-nav [data-wb]{display:none!important}' +
+    '.lj-btn{position:relative;width:var(--b);height:var(--b);border:0;border-radius:50%;padding:0;background:transparent;color:inherit;' +
+    'display:flex;align-items:center;justify-content:center;cursor:pointer;touch-action:manipulation;transition:background .15s,color .15s}' +
+    '.lj-btn svg{width:calc(var(--b) * .5);height:calc(var(--b) * .5)}' +
+    '.lj-btn:disabled{opacity:.3;cursor:default}' +
+    '.lj-btn.lj-on{background:#dceaff;color:#0a64d8}' +
+    '.lj-fab{width:calc(var(--b) + 12px);height:calc(var(--b) + 12px)}' +
+    '.lj-fab.lj-on{background:#0a64d8;color:#fff}' +
+    '.lj-badge{position:absolute;right:16%;bottom:16%;width:22%;height:22%;border-radius:50%;box-shadow:0 0 0 2px #fff,0 0 0 3px rgba(0,0,0,.15)}' +
+    '.lj-sep{align-self:stretch;height:1px;margin:4px 10px;background:currentColor;opacity:.14}' +
+    '.lj-nav .lj-sep{width:1px;height:auto;margin:10px 4px}' +
+    '.lj-wrap{position:relative;display:flex}' +
+    // Pop-up cards open beside the column (or on its left when flipped), bottom-aligned with their button.
+    '.lj-pop{display:none;position:absolute;left:calc(100% + 20px);bottom:-6px;padding:14px;gap:10px;border-radius:22px}' +
+    '.lj-right .lj-pop{left:auto;right:calc(100% + 20px)}' +
+    '.lj-pop.lj-show{display:grid}' +
+    '.lj-pop h4{grid-column:1/-1;margin:0 4px;font-size:12px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:#6e6e73}' +
+    '.lj-opts{grid-template-columns:repeat(7,40px)}' +
+    '.lj-hlopts{grid-template-columns:repeat(3,40px)}' +
+    '.lj-fonts{grid-template-columns:repeat(3,auto)}' +
+    '.lj-sw{width:40px;height:40px;border-radius:50%;border:0;padding:0;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(0,0,0,.15)}' +
+    '.lj-sw.lj-on{box-shadow:0 0 0 3px #fff,0 0 0 6px #0a64d8}' +
+    '.lj-row{grid-column:1/-1;display:flex;gap:8px}' +
+    '.lj-chip{height:44px;min-width:56px;border:0;border-radius:12px;background:#eef1f5;color:inherit;cursor:pointer;' +
+    'display:flex;align-items:center;justify-content:center;font-size:20px;padding:0 12px}' +
+    '.lj-chip i{display:block;border-radius:50%;background:currentColor}' +
+    '.lj-chip.lj-on{background:#0a64d8;color:#fff}' +
+    '.lj-menu{width:340px;padding:8px;gap:0}' +
+    '.lj-mi{display:flex;align-items:center;gap:14px;width:100%;height:48px;padding:0 14px;border:0;border-radius:12px;background:transparent;' +
+    'color:inherit;font-size:19px;cursor:pointer;text-align:left;white-space:nowrap}' +
+    '.lj-mi svg{width:22px;height:22px;flex:none}' +
+    '.lj-mi:hover{background:#f2f4f7}' +
+    '.lj-mi.lj-on{background:#dceaff;color:#0a64d8}' +
+    '.lj-mi.lj-danger{color:#d70015}' +
+    '.lj-menu hr{border:0;height:1px;background:#e5e5ea;margin:6px 10px}' +
+    '.lj-sub{display:grid;gap:10px;padding:6px 8px 8px}' +
+    '.lj-seg{display:flex;padding:3px;border-radius:12px;background:#eef1f5}' +
+    '.lj-seg button{flex:1;height:38px;border:0;border-radius:9px;background:transparent;color:inherit;font-size:15px;cursor:pointer}' +
+    '.lj-seg button.lj-on{background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);font-weight:600}' +
+    '.lj-boards{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}' +
+    '.lj-boards .lj-sw{width:100%;height:auto;aspect-ratio:1;border-radius:12px}' +
+    '.lj-sub .lj-row .lj-chip{flex:1;font-size:14px;padding:0 6px}';
+  document.head.appendChild(css);
+
+  // ---------- Stage ----------
+  var stage = document.createElement('div');
+  stage.className = 'lj-stage';
+  var slides = Array.prototype.slice.call(document.querySelectorAll('section.slide'));
+  slides.forEach(function (s, i) { s.ljKey = 'd' + i; stage.appendChild(s); }); // storage key; pop-up boards get 'p…'
+  document.body.insertBefore(stage, document.body.firstChild);
+  function isBoard(s) { return s.hasAttribute('data-whiteboard'); }
+  function boardColour(s) { return s.ljColour || BOARDS[0][0]; }
+  function isDark(s) { return !!s && isBoard(s) && DARK_BOARDS.indexOf(boardColour(s)) >= 0; }
+  function byKey(k) { for (var i = 0; i < slides.length; i++) if (slides[i].ljKey === k) return slides[i]; return null; }
+
+  function layer() {
+    var c = document.createElement('canvas');
+    c.className = 'lj-ink';
+    stage.appendChild(c);
+    return c.getContext('2d');
+  }
+  // Layers, bottom to top: finished ink (and the whiteboard background), text boxes, the live layer
+  // (strokes being drawn, lasso, selection box).
+  var baseCtx = layer();
+  var textLayer = document.createElement('div');
+  textLayer.className = 'lj-texts';
+  stage.appendChild(textLayer);
+  var liveCtx = layer();
+  var measure = document.createElement('canvas').getContext('2d');
+
+  function sizeCanvas(ctx, px) {
+    ctx.canvas.width = Math.round(W * px);
+    ctx.canvas.height = Math.round(H * px);
+    ctx.lineCap = ctx.lineJoin = 'round';
+  }
+  function fit() {
+    var k = Math.min(innerWidth / W, innerHeight / H);
+    var x = (innerWidth - W * k) / 2, y = (innerHeight - H * k) / 2;
+    stage.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + k + ')';
+    sizeCanvas(baseCtx, k * (devicePixelRatio || 1));
+    sizeCanvas(liveCtx, k * (devicePixelRatio || 1));
+    redraw();
+    drawLive();
+  }
+
+  // ---------- Views ----------
+  // Ordinary slides use stage coordinates. A whiteboard slide has a view onto an infinite board:
+  // stage point = (board point − (x, y)) × z. Home is { x: 0, y: 0, z: 1 }.
+  var HOME = { x: 0, y: 0, z: 1 };
+  var views = new Map();
+  function viewOf(s) {
+    if (!s || !isBoard(s)) return HOME;
+    if (!views.has(s)) views.set(s, { x: 0, y: 0, z: 1 });
+    return views.get(s);
+  }
+  function applyView(ctx, v) {
+    var px = ctx.canvas.width / W;
+    ctx.setTransform(px * v.z, 0, 0, px * v.z, -v.x * v.z * px, -v.y * v.z * px);
+  }
+  function wipe(ctx) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+  }
+  function zoomBy(v, f) {
+    var z = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, v.z * f));
+    var cx = v.x + W / 2 / v.z, cy = v.y + H / 2 / v.z; // keep the middle of the screen still
+    return { x: cx - W / 2 / z, y: cy - H / 2 / z, z: z };
+  }
+  // Glide a board's view to `to`, easing in and out. The middle of the screen moves in a straight line and
+  // the zoom changes evenly (geometrically), so nothing seems to swing sideways.
+  var anim = null;
+  function animateView(s, to) {
+    var from = viewOf(s), t0 = performance.now(), me = anim = { s: s, to: to };
+    var c0 = [from.x + W / 2 / from.z, from.y + H / 2 / from.z], c1 = [to.x + W / 2 / to.z, to.y + H / 2 / to.z];
+    (function frame(now) {
+      if (anim !== me) return; // replaced by a newer zoom, or stopped by a touch
+      var t = Math.min(1, (now - t0) / ZOOM_MS), e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      var z = from.z * Math.pow(to.z / from.z, e);
+      var cx = c0[0] + (c1[0] - c0[0]) * e, cy = c0[1] + (c1[1] - c0[1]) * e;
+      views.set(s, t < 1 ? { x: cx - W / 2 / z, y: cy - H / 2 / z, z: z } : to);
+      if (s === slides[cur]) { redraw(); drawLive(); }
+      if (t < 1) requestAnimationFrame(frame); else anim = null;
+    })(t0);
+  }
+  function fitView(s) { // shows everything on the board, never magnified
+    var items = inkOf(s).items;
+    if (!items.length) return { x: 0, y: 0, z: 1 };
+    var b = items.map(bbox).reduce(function (a, c) {
+      return [Math.min(a[0], c[0]), Math.min(a[1], c[1]), Math.max(a[2], c[2]), Math.max(a[3], c[3])];
+    });
+    var z = Math.max(ZOOM_MIN, Math.min(1, W / (b[2] - b[0] + 80), H / (b[3] - b[1] + 80)));
+    return { x: (b[0] + b[2]) / 2 - W / 2 / z, y: (b[1] + b[3]) / 2 - H / 2 / z, z: z };
+  }
+  function zoomCmd(c) {
+    finishEdit();
+    var s = slides[cur], v = anim && anim.s === s ? anim.to : viewOf(s); // quick taps build on where it's heading
+    if (c === 'in') animateView(s, zoomBy(v, ZOOM_STEP));
+    if (c === 'out') animateView(s, zoomBy(v, 1 / ZOOM_STEP));
+    if (c === 'home') animateView(s, { x: 0, y: 0, z: 1 });
+    if (c === 'fit') animateView(s, fitView(s));
+  }
+
+  // ---------- Ink data ----------
+  // Per slide: { items: [], undo: [], redo: [] }. Items (whiteboard slides: in board coordinates):
+  //   stroke { t: 'pen' | 'hl', c: colour, w: width, p: [x, y, x, y, …] }   (stage 2–3 strokes have no t: treated as pen)
+  //   text   { t: 'text', x, y, s: size, f: font, c: colour, v: text }
+  //   object { t: 'obj', k: 'ten-frame' | 'number-line' | 'hundred-chart', x, y, s: scale }
+  // Rule: ink.items is never changed in place — every change makes a new array, so undo just keeps the old arrays.
+  var inks = new Map();
+  function inkOf(slide) {
+    if (!inks.has(slide)) {
+      var k = slide.getAttribute('data-whiteboard'); // a planned ten frame etc. starts at Home
+      inks.set(slide, { items: OBJECTS[k] ? [newObj(k, HOME)] : [], undo: [], redo: [] });
+    }
+    return inks.get(slide);
+  }
+  function newObj(k, v) { // centred in view v, at the size it looks at 100%
+    var o = OBJECTS[k], s = 1 / v.z;
+    return { t: 'obj', k: k, s: s, x: Math.round(v.x + (W / v.z - o.w * s) / 2), y: Math.round(v.y + (H / v.z - o.h * s) / 2) };
+  }
+  function commit(ink, items) {
+    ink.undo.push(ink.items);
+    ink.redo = [];
+    ink.items = items;
+    changed();
+  }
+  function changed() { sel = null; redraw(); drawLive(); queueSave(); }
+
+  // ---------- Geometry ----------
+  function textLines(it) { return it.v.split('\n'); }
+  function bbox(it) {
+    if (it.t === 'obj') {
+      var ob = OBJECTS[it.k];
+      return [it.x, it.y, it.x + ob.w * it.s, it.y + ob.h * it.s];
+    }
+    if (it.t === 'text') {
+      measure.font = it.s + 'px ' + FONTS[it.f];
+      var lines = textLines(it), w = 0;
+      lines.forEach(function (l) { w = Math.max(w, measure.measureText(l).width); });
+      return [it.x, it.y, it.x + w, it.y + lines.length * it.s * 1.2];
+    }
+    var p = it.p, b = [Infinity, Infinity, -Infinity, -Infinity], h = it.w / 2;
+    for (var i = 0; i < p.length; i += 2) {
+      b[0] = Math.min(b[0], p[i] - h); b[1] = Math.min(b[1], p[i + 1] - h);
+      b[2] = Math.max(b[2], p[i] + h); b[3] = Math.max(b[3], p[i + 1] + h);
+    }
+    return b;
+  }
+  function segDist(px, py, ax, ay, bx, by) {
+    var dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy;
+    var t = l ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l)) : 0;
+    return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+  }
+  function hits(it, x, y, r) {
+    if (!it.p) {
+      var b = bbox(it);
+      return x > b[0] - r && x < b[2] + r && y > b[1] - r && y < b[3] + r;
+    }
+    var p = it.p, n = p.length, lim = r + it.w / 2;
+    if (n === 2) return Math.hypot(x - p[0], y - p[1]) <= lim;
+    for (var i = 0; i < n - 2; i += 2) if (segDist(x, y, p[i], p[i + 1], p[i + 2], p[i + 3]) <= lim) return true;
+    return false;
+  }
+  function inPoly(x, y, poly) { // ray casting; poly is [x, y, x, y, …]
+    var inside = false;
+    for (var i = 0, j = poly.length - 2; i < poly.length; j = i, i += 2) {
+      if ((poly[i + 1] > y) !== (poly[j + 1] > y) &&
+          x < (poly[j] - poly[i]) * (y - poly[i + 1]) / (poly[j + 1] - poly[i + 1]) + poly[i]) inside = !inside;
+    }
+    return inside;
+  }
+  // Scale by k around (ox, oy), then shift by (dx, dy). Returns a new item.
+  function transform(it, ox, oy, k, dx, dy) {
+    var o = {}, key;
+    for (key in it) o[key] = it[key];
+    if (it.p) {
+      o.w = it.w * k;
+      o.p = it.p.map(function (v, i) { return i % 2 ? oy + (v - oy) * k + dy : ox + (v - ox) * k + dx; });
+    } else {
+      o.x = ox + (it.x - ox) * k + dx; o.y = oy + (it.y - oy) * k + dy; o.s = it.s * k;
+    }
+    return o;
+  }
+
+  // ---------- Drawing ----------
+  function drawStroke(ctx, s) {
+    var p = s.p, n = p.length, i;
+    ctx.globalAlpha = s.t === 'hl' ? HL_ALPHA : 1;
+    ctx.strokeStyle = s.c;
+    ctx.lineWidth = s.w;
+    ctx.beginPath();
+    ctx.moveTo(p[0], p[1]);
+    // Quadratic curves through the midpoints between points.
+    for (i = 2; i < n - 2; i += 2) ctx.quadraticCurveTo(p[i], p[i + 1], (p[i] + p[i + 2]) / 2, (p[i + 1] + p[i + 3]) / 2);
+    ctx.lineTo(p[n - 2], p[n - 1]); // a single point becomes a dot (round cap)
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  function drawText(ctx, it) { // for export; on screen, text boxes are DOM elements
+    ctx.font = it.s + 'px ' + FONTS[it.f];
+    ctx.fillStyle = it.c;
+    ctx.textBaseline = 'top';
+    textLines(it).forEach(function (l, i) { ctx.fillText(l, it.x, it.y + it.s * (0.1 + 1.2 * i)); });
+  }
+  function drawObj(ctx, it, fg) {
+    ctx.save();
+    ctx.translate(it.x, it.y);
+    ctx.scale(it.s, it.s);
+    ctx.strokeStyle = ctx.fillStyle = fg;
+    OBJECTS[it.k].draw(ctx);
+    ctx.restore();
+  }
+  // Objects at the back, then highlighter, then pen ink. fg is the template objects' colour.
+  function drawItems(ctx, items, fg) {
+    items.forEach(function (it) { if (it.t === 'obj') drawObj(ctx, it, fg); });
+    items.forEach(function (it) { if (it.t === 'hl') drawStroke(ctx, it); });
+    items.forEach(function (it) { if (it.p && it.t !== 'hl') drawStroke(ctx, it); });
+  }
+  // Whiteboard paper: lines and grid repeat across the whole board, drawn only where the view can see.
+  function drawBg(ctx, s, v) {
+    if (!isBoard(s)) return;
+    var x0 = v.x, y0 = v.y, x1 = v.x + W / v.z, y1 = v.y + H / v.z, t = s.getAttribute('data-whiteboard'), i;
+    var lw = Math.max(2, 1 / v.z); // never thinner than a screen pixel
+    var dark = isDark(s), light = dark ? 'rgba(255,255,255,.28)' : '#9cc3ea', strong = dark ? 'rgba(255,255,255,.55)' : '#3d6fb6';
+    function line(ax, ay, bx, by, colour, width, dash) {
+      ctx.strokeStyle = colour; ctx.lineWidth = width; ctx.setLineDash(dash);
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+    }
+    ctx.fillStyle = boardColour(s);
+    ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    if (t === 'grid') {
+      var g = dark ? 'rgba(255,255,255,.18)' : '#d3dbe6';
+      for (i = Math.floor(x0 / GRID) * GRID; i <= x1; i += GRID) line(i, y0, i, y1, g, lw, []);
+      for (i = Math.floor(y0 / GRID) * GRID; i <= y1; i += GRID) line(x0, i, x1, i, g, lw, []);
+    }
+    if (t === 'lines') {
+      for (i = Math.floor(y0 / LINE_GAP) * LINE_GAP; i <= y1; i += LINE_GAP) line(x0, i, x1, i, light, lw, []);
+    }
+    if (t === 'handwriting-lines') {
+      for (i = Math.floor(y0 / LINE_SET) * LINE_SET; i <= y1; i += LINE_SET) {
+        line(x0, i + 40, x1, i + 40, light, lw, []);           // top line
+        line(x0, i + 85, x1, i + 85, light, lw, [14, 12]);     // dashed middle line
+        line(x0, i + 130, x1, i + 130, strong, lw * 1.5, []);  // baseline
+      }
+    }
+    ctx.setLineDash([]);
+  }
+  function redraw() {
+    wipe(baseCtx);
+    var s = slides[cur];
+    if (!s) return;
+    var v = viewOf(s), items = inkOf(s).items;
+    applyView(baseCtx, v);
+    drawBg(baseCtx, s, v);
+    drawItems(baseCtx, items, isDark(s) ? '#f2f2f2' : '#222');
+    textLayer.style.transform = 'scale(' + v.z + ') translate(' + -v.x + 'px,' + -v.y + 'px)';
+    renderTexts(items);
+  }
+  function renderTexts(items) {
+    Array.prototype.slice.call(textLayer.children).forEach(function (el) { if (!editing || el !== editing.el) el.remove(); });
+    items.forEach(function (it) {
+      if (it.t !== 'text' || (editing && editing.old === it)) return;
+      textLayer.appendChild(textEl(it));
+    });
+  }
+  function textEl(it) {
+    var el = document.createElement('div');
+    el.className = 'lj-text';
+    el.style.left = it.x + 'px';
+    el.style.top = it.y + 'px';
+    el.style.font = it.s + 'px/1.2 ' + FONTS[it.f];
+    el.style.color = it.c;
+    el.textContent = it.v;
+    return el;
+  }
+
+  function selBox(z) {
+    var items = inkOf(sel.slide).items, b = [Infinity, Infinity, -Infinity, -Infinity], pad = 12 / z;
+    sel.ids.forEach(function (i) {
+      var c = bbox(items[i]);
+      b = [Math.min(b[0], c[0]), Math.min(b[1], c[1]), Math.max(b[2], c[2]), Math.max(b[3], c[3])];
+    });
+    return [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad];
+  }
+  function delAt(b, z) { return [b[2], b[1] - 44 / z]; } // kept well away from the resize handle, even on a thin selection
+  function drawLive() {
+    wipe(liveCtx);
+    var slide = slides[cur], v = viewOf(slide), z = v.z, c = liveCtx;
+    applyView(c, v);
+    function dashed(colour) { c.setLineDash([12 / z, 10 / z]); c.strokeStyle = colour; c.lineWidth = 3 / z; }
+    function dot(x, y, r, colour) { c.fillStyle = colour; c.beginPath(); c.arc(x, y, r / z, 0, 7); c.fill(); }
+    lives.forEach(function (g) {
+      if (g.slide !== slide) return;
+      if (g.s) drawStroke(c, g.s);
+      if (g.kind === 'lasso') {
+        dashed('#2f6fe0');
+        c.beginPath();
+        for (var i = 0; i < g.path.length; i += 2) c.lineTo(g.path[i], g.path[i + 1]);
+        c.stroke(); c.setLineDash([]);
+      }
+      if (g.at) {
+        c.strokeStyle = '#888'; c.lineWidth = 2 / z;
+        c.beginPath(); c.arc(g.at[0], g.at[1], g.r, 0, 7); c.stroke();
+      }
+    });
+    if (editing && editing.slide === slide) { // resize dot on the box being typed in
+      var t = textHandle();
+      dot(t[0], t[1], 16, '#2f6fe0');
+    }
+    if (sel && sel.slide === slide) {
+      var b = selBox(z);
+      dashed('#2f6fe0');
+      c.strokeRect(b[0], b[1], b[2] - b[0], b[3] - b[1]);
+      c.setLineDash([]);
+      dot(b[2], b[3], 20, '#2f6fe0'); // resize handle, bottom-right
+      var d = delAt(b, z);              // delete, above the top-right corner
+      dot(d[0], d[1], 24, '#d62828');
+      var x = 9 / z;
+      c.strokeStyle = '#fff'; c.lineWidth = 5 / z;
+      c.beginPath();
+      c.moveTo(d[0] - x, d[1] - x); c.lineTo(d[0] + x, d[1] + x);
+      c.moveTo(d[0] + x, d[1] - x); c.lineTo(d[0] - x, d[1] + x);
+      c.stroke();
+    }
+  }
+
+  function undo() {
+    finishEdit();
+    var ink = inkOf(slides[cur]);
+    if (ink.undo.length) { ink.redo.push(ink.items); ink.items = ink.undo.pop(); changed(); }
+  }
+  function redo() {
+    finishEdit();
+    var ink = inkOf(slides[cur]);
+    if (ink.redo.length) { ink.undo.push(ink.items); ink.items = ink.redo.pop(); changed(); }
+  }
+  function clearSlide() { // keeps template objects; can be undone
+    finishEdit();
+    var ink = inkOf(slides[cur]), keep = ink.items.filter(function (it) { return it.t === 'obj'; });
+    if (keep.length !== ink.items.length) commit(ink, keep);
+  }
+  function clearAll() {
+    finishEdit();
+    if (!confirm('Clear all the ink on every slide of this lesson?\nThis can\'t be undone.')) return;
+    inks.clear();
+    changed();
+  }
+
+  // ---------- Pop-up whiteboards ----------
+  var popups = []; // [{ id, after: key of the slide it follows }], in the order they were made
+  function makeBoard(id) {
+    var s = document.createElement('section');
+    s.className = 'slide';
+    s.setAttribute('data-whiteboard', 'blank');
+    s.ljKey = id;
+    s.ljPopup = true;
+    return s;
+  }
+  function insertAfter(s, afterKey) {
+    var here = slides[cur], a = byKey(afterKey), i = a ? slides.indexOf(a) : slides.length - 1;
+    slides[i].after(s);
+    slides.splice(i + 1, 0, s);
+    if (here) cur = slides.indexOf(here);
+    navState();
+  }
+  function newBoard() {
+    finishEdit();
+    var id = 'p' + Date.now().toString(36), after = slides[cur].ljKey;
+    popups.push({ id: id, after: after });
+    insertAfter(makeBoard(id), after);
+    go(cur + 1);
+    queueSave();
+  }
+  function deleteBoard() {
+    var s = slides[cur];
+    if (!s.ljPopup || !confirm('Delete this whiteboard and everything on it?')) return;
+    finishEdit();
+    var gone = popups.filter(function (p) { return p.id === s.ljKey; })[0];
+    popups = popups.filter(function (p) { return p !== gone; });
+    popups.forEach(function (p) { if (p.after === gone.id) p.after = gone.after; });
+    var i = cur;
+    slides.splice(i, 1);
+    s.remove();
+    inks.delete(s);
+    views.delete(s);
+    cur = -1;
+    go(i - 1);
+    queueSave();
+  }
+  function setBackground(t) {
+    slides[cur].setAttribute('data-whiteboard', t);
+    redraw();
+    showChoices();
+    queueSave();
+  }
+  function setBoardColour(c) {
+    slides[cur].ljColour = c;
+    matchPen();
+    redraw();
+    showChoices();
+    queueSave();
+  }
+  // Moving between a light and a dark board swaps a black pen for white (and back). Any other colour is left alone.
+  var wasDark = false;
+  function matchPen() {
+    var d = isDark(slides[cur]);
+    if (d === wasDark) return;
+    wasDark = d;
+    if (d && colour === '#000000') colour = '#ffffff';
+    else if (!d && colour === '#ffffff') colour = '#000000';
+  }
+
+  // ---------- Storage (IndexedDB on this laptop, one record per lesson) ----------
+  // Record: { slides: { key: [item, …] }, bg: { key: template }, colour: { key: board colour }, popups: [{ id, after }] }.
+  // Keys: 'd<n>' for the deck's own slides, 'p…' for pop-up boards. (Stage 3–4 records used plain numbers.)
+  // Undo history isn't stored.
+  var db = new Promise(function (ok, fail) {
+    var r = indexedDB.open('lesson.js', 1);
+    r.onupgradeneeded = function () { r.result.createObjectStore('ink'); };
+    r.onsuccess = function () { ok(r.result); };
+    r.onerror = function () { fail(r.error); };
+  });
+  function idb(mode, fn) {
+    return db.then(function (d) {
+      return new Promise(function (ok, fail) {
+        var tx = d.transaction('ink', mode), req = fn(tx.objectStore('ink'));
+        tx.oncomplete = function () { ok(req.result); };
+        tx.onerror = tx.onabort = function () { fail(tx.error); };
+      });
+    });
+  }
+  var saveTimer = 0, warned = false;
+  function storageFailed(e) {
+    console.error('lesson.js storage:', e);
+    if (!warned) { warned = true; alert('lesson.js: the ink could not be saved on this computer.\n' + e); }
+  }
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    var rec = { slides: {}, bg: {}, colour: {}, popups: popups };
+    slides.forEach(function (s) {
+      var ink = inks.get(s);
+      // Whiteboards are saved even when empty, so a deleted ten frame etc. stays deleted.
+      if (ink && (ink.items.length || isBoard(s))) rec.slides[s.ljKey] = ink.items;
+      if (isBoard(s)) rec.bg[s.ljKey] = s.getAttribute('data-whiteboard');
+      if (s.ljColour) rec.colour[s.ljKey] = s.ljColour;
+    });
+    idb('readwrite', function (st) { return st.put(rec, LESSON); }).catch(storageFailed);
+  }
+  function queueSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(save, SAVE_DELAY);
+  }
+  // Don't lose the last change if the tab is closed straight after it.
+  addEventListener('pagehide', function () { if (saveTimer) save(); });
+  document.addEventListener('visibilitychange', function () { if (document.hidden && saveTimer) save(); });
+
+  idb('readonly', function (st) { return st.get(LESSON); }).then(function (rec) {
+    if (!rec) return;
+    (rec.popups || []).forEach(function (p) { popups.push(p); insertAfter(makeBoard(p.id), p.after); });
+    Object.keys(rec.bg || {}).forEach(function (k) { var s = byKey(k); if (s) s.setAttribute('data-whiteboard', rec.bg[k]); });
+    Object.keys(rec.colour || {}).forEach(function (k) { var s = byKey(k); if (s) s.ljColour = rec.colour[k]; });
+    matchPen();
+    Object.keys(rec.slides).forEach(function (k) {
+      var s = byKey(/^\d+$/.test(k) ? 'd' + k : k);
+      if (!s) return;
+      var ink = inkOf(s);
+      // The saved items replace the starting template object; keep anything drawn while loading.
+      ink.items = rec.slides[k].concat(ink.items.filter(function (it) { return it.t !== 'obj'; }));
+    });
+    redraw();
+    showChoices();
+  }).catch(storageFailed);
+
+  // ---------- Save as picture ----------
+  // Ordinary slide: the slide is copied with every element's computed style written inline, put in an SVG
+  // <foreignObject>, drawn onto a canvas, and the ink and text drawn on top.
+  // Whiteboard slide: the Fit-all view of the board.
+  // ponytail: a slide's pictures appear only if the browser allows reading them (embedded data: images, or same
+  // web address as the deck). Videos, <canvas> and web fonts don't come through.
+  function inlineStyles(src, dst) {
+    var cs = getComputedStyle(src), t = '';
+    for (var i = 0; i < cs.length; i++) t += cs[i] + ':' + cs.getPropertyValue(cs[i]) + ';';
+    dst.setAttribute('style', t);
+    if (src.tagName === 'IMG') {
+      try {
+        var c = document.createElement('canvas');
+        c.width = src.naturalWidth; c.height = src.naturalHeight;
+        c.getContext('2d').drawImage(src, 0, 0);
+        dst.setAttribute('src', c.toDataURL());
+      } catch (e) { /* picture not readable: left out */ }
+    }
+    for (var j = 0; j < src.children.length; j++) inlineStyles(src.children[j], dst.children[j]);
+  }
+  function slidePicture(slide) {
+    return new Promise(function (ok) {
+      var clone = slide.cloneNode(true);
+      inlineStyles(slide, clone);
+      clone.style.position = 'absolute';
+      clone.style.left = clone.style.top = '0';
+      var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '"><foreignObject width="100%" height="100%">' +
+        '<div xmlns="http://www.w3.org/1999/xhtml" style="position:relative;width:' + W + 'px;height:' + H + 'px;overflow:hidden;background:#fff">' +
+        new XMLSerializer().serializeToString(clone) + '</div></foreignObject></svg>';
+      var img = new Image();
+      img.onload = function () { ok(img); };
+      img.onerror = function () { ok(null); };
+      img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    });
+  }
+  function savePicture() {
+    finishEdit();
+    var slide = slides[cur], n = cur + 1, board = isBoard(slide);
+    (board ? Promise.resolve(null) : slidePicture(slide)).then(function (img) {
+      var ctx = document.createElement('canvas').getContext('2d');
+      sizeCanvas(ctx, 1);
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, W, H);
+      if (img) ctx.drawImage(img, 0, 0);
+      var v = board ? fitView(slide) : HOME, items = inkOf(slide).items;
+      applyView(ctx, v);
+      drawBg(ctx, slide, v);
+      drawItems(ctx, items, isDark(slide) ? '#f2f2f2' : '#222');
+      items.forEach(function (it) { if (it.t === 'text') drawText(ctx, it); });
+      ctx.canvas.toBlob(function (blob) {
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = LESSON.replace(/[^\w-]+/g, '_') + '-slide-' + n + '.png';
+        a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 10000);
+        if (!img && !board) alert('lesson.js: the slide itself couldn\'t be captured, so the picture only has the ink.');
+      });
+    }).catch(function (e) { alert('lesson.js: could not save the picture.\n' + e); });
+  }
+
+  // ---------- Touch (and mouse) input ----------
+  // Touch is handled while any tool is selected. The mouse never draws: it is only handled while the Text tool
+  // (to place and edit text boxes) or the Hand (to move a whiteboard) is selected; otherwise it always reaches the slide.
+  var tool = null, colour = COLOURS[0], size = SIZES[1], hlColour = HL_COLOURS[0], font = 'sans', group = false, eraseWhole = false;
+  var lives = new Map(); // pointerId -> gesture in progress
+  var sel = null;        // { slide, ids: Set of item indexes } — the lasso selection
+
+  function toStage(e) {
+    var r = stage.getBoundingClientRect();
+    return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height];
+  }
+  function toBoard(e) { // stage point → this slide's coordinates (the same thing on ordinary slides)
+    var p = toStage(e), v = viewOf(slides[cur]);
+    return [Math.round((p[0] / v.z + v.x) * 10) / 10, Math.round((p[1] / v.z + v.y) * 10) / 10];
+  }
+  function mouseTool() { return tool === 'text' || tool === 'hand'; }
+  function ours(e) {
+    if (e.pointerType === 'touch') return tool || lives.size;
+    return e.pointerType === 'mouse' && (mouseTool() || lives.has(e.pointerId));
+  }
+
+  stage.addEventListener('pointerdown', function (e) {
+    if (!ours(e) || e.button > 0) return;
+    if (editing && editing.el.contains(e.target)) return; // inside the box being typed in: let the browser place the cursor
+    e.preventDefault(); // also stops the browser making mouse events from this touch
+    e.stopPropagation();
+    showPop(null);
+    if (!tool) return;
+    anim = null; // a touch stops a zoom glide where it is
+    var drawing = tool === 'pen' || tool === 'hl';
+    if (lives.size && !(group && drawing)) return; // first contact wins, unless Group mode lets every contact draw
+    var pt = toBoard(e), slide = slides[cur], ink = inkOf(slide), v = viewOf(slide), z = v.z;
+    var g = { slide: slide, ink: ink, before: ink.items };
+    if (tool === 'text') {
+      var h = editing && textHandle();
+      if (!h || Math.hypot(pt[0] - h[0], pt[1] - h[1]) > GRAB / z) return textTap(pt, z);
+      g.kind = 'textsize'; g.start = pt; g.s0 = editing.item.s; // drag the resize dot of the box being typed in
+    }
+    if (tool === 'hand') {
+      g.kind = 'pan'; g.start = toStage(e); g.v0 = { x: v.x, y: v.y };
+    } else if (drawing) { // thickness stays the same on screen whatever the zoom
+      g.s = tool === 'pen' ? { t: 'pen', c: colour, w: size / z, p: pt } : { t: 'hl', c: hlColour, w: HL_SIZE / z, p: pt };
+    } else if (tool === 'eraser') {
+      sel = null;
+      g.r = ERASE_R / z;
+      erase(g, pt);
+    } else if (tool === 'select') {
+      g.z = z;
+      selectDown(g, pt);
+    }
+    stage.setPointerCapture(e.pointerId);
+    lives.set(e.pointerId, g);
+    drawLive();
+  }, true);
+
+  stage.addEventListener('pointermove', function (e) {
+    if (!ours(e)) return;
+    e.stopPropagation();
+    var g = lives.get(e.pointerId);
+    if (!g) return;
+    var v = viewOf(g.slide);
+    if (g.kind === 'pan') {
+      var s = toStage(e);
+      v.x = g.v0.x - (s[0] - g.start[0]) / v.z;
+      v.y = g.v0.y - (s[1] - g.start[1]) / v.z;
+      redraw();
+      return drawLive();
+    }
+    var evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+    (evs.length ? evs : [e]).forEach(function (ev) {
+      var q = toBoard(ev), p = g.s ? g.s.p : g.path;
+      if (p) {
+        if (Math.hypot(q[0] - p[p.length - 2], q[1] - p[p.length - 1]) >= MIN_STEP / v.z) p.push(q[0], q[1]);
+      } else if (g.at) erase(g, q);
+      else if (g.kind === 'textsize') textResize(g, q);
+      else if (g.kind) selectMove(g, q);
+    });
+    drawLive();
+  }, true);
+
+  function lift(e) {
+    if (!ours(e)) return;
+    e.stopPropagation();
+    var g = lives.get(e.pointerId);
+    if (!g) return;
+    lives.delete(e.pointerId);
+    if (g.s) commit(g.ink, g.ink.items.concat([g.s]));
+    else if (g.kind === 'lasso') selectLasso(g);
+    else if (g.ink.items !== g.before) { // eraser, move, resize: one undo step for the whole gesture
+      g.ink.undo.push(g.before);
+      g.ink.redo = [];
+      queueSave();
+    }
+    drawLive();
+  }
+  stage.addEventListener('pointerup', lift, true);
+  stage.addEventListener('pointercancel', lift, true);
+
+  // A tap with a tool (or a mouse click with Text or Hand) must not also press a button or reveal on the slide.
+  ['click', 'contextmenu'].forEach(function (t) {
+    stage.addEventListener(t, function (e) {
+      if (editing && editing.el.contains(e.target)) return;
+      if ((tool && e.pointerType === 'touch') || (mouseTool() && e.pointerType === 'mouse')) { e.preventDefault(); e.stopPropagation(); }
+    }, true);
+  });
+
+  // ---------- Eraser: rubs out the part of a stroke it goes over, or the whole stroke (choice in its pop-up).
+  // Text boxes are always removed whole. Template objects are left alone (Select can delete them). ----------
+  function erase(g, pt) {
+    var from = g.at || pt, steps = Math.max(1, Math.ceil(Math.hypot(pt[0] - from[0], pt[1] - from[1]) / (g.r / 2)));
+    var keep = [], any = false;
+    g.ink.items.forEach(function (it) {
+      if (it.t === 'obj') return keep.push(it);
+      var hit = false;
+      for (var i = 1; i <= steps && !hit; i++) {
+        hit = hits(it, from[0] + (pt[0] - from[0]) * i / steps, from[1] + (pt[1] - from[1]) * i / steps, g.r);
+      }
+      if (!hit) return keep.push(it);
+      any = true;
+      if (!eraseWhole && it.p) Array.prototype.push.apply(keep, cutStroke(it, from, pt, g.r));
+    });
+    g.at = pt;
+    if (any) { g.ink.items = keep; redraw(); }
+  }
+  // The pieces of a stroke left after an eraser of radius r has moved from a to b.
+  function cutStroke(it, a, b, r) {
+    var lim = r + it.w / 2, p = densify(it.p, r / 2), out = [], run = [];
+    function flush() {
+      if (run.length >= 4) { var o = transform(it, 0, 0, 1, 0, 0); o.p = run; out.push(o); }
+      run = [];
+    }
+    for (var i = 0; i < p.length; i += 2) {
+      if (segDist(p[i], p[i + 1], a[0], a[1], b[0], b[1]) <= lim) flush();
+      else run.push(p[i], p[i + 1]);
+    }
+    flush();
+    return out;
+  }
+  // Adds points so no two are more than `step` apart, so a cut lands where the eraser touched.
+  function densify(p, step) {
+    var out = [p[0], p[1]];
+    for (var i = 2; i < p.length; i += 2) {
+      var n = Math.ceil(Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1]) / step);
+      for (var j = 1; j <= n; j++) {
+        out.push(Math.round((p[i - 2] + (p[i] - p[i - 2]) * j / n) * 10) / 10, Math.round((p[i - 1] + (p[i + 1] - p[i - 1]) * j / n) * 10) / 10);
+      }
+    }
+    return out;
+  }
+
+  // ---------- Select / lasso ----------
+  function selectDown(g, pt) {
+    var grab = GRAB / g.z;
+    if (sel && sel.slide === g.slide) {
+      var b = selBox(g.z), d = delAt(b, g.z);
+      var toDel = Math.hypot(pt[0] - d[0], pt[1] - d[1]), toSize = Math.hypot(pt[0] - b[2], pt[1] - b[3]);
+      if (toDel <= grab && toDel < toSize) { // delete
+        var ids = sel.ids;
+        commit(g.ink, g.ink.items.filter(function (it, i) { return !ids.has(i); }));
+        g.before = g.ink.items; // already one undo step; lift mustn't add another
+        return;
+      }
+      var mode = toSize <= grab ? 'resize' : (pt[0] > b[0] && pt[0] < b[2] && pt[1] > b[1] && pt[1] < b[3]) ? 'move' : null;
+      if (mode) { g.kind = mode; g.start = pt; g.box = b; return; }
+    }
+    sel = null;
+    g.kind = 'lasso';
+    g.path = pt.slice();
+  }
+  function selectMove(g, pt) {
+    var b = g.box, ox = b[0], oy = b[1], k = 1, dx = 0, dy = 0;
+    if (g.kind === 'move') {
+      dx = pt[0] - g.start[0]; dy = pt[1] - g.start[1];
+    } else { // resize from the top-left corner, keeping the shape
+      k = Math.max(0.1, Math.hypot(pt[0] - ox, pt[1] - oy) / Math.hypot(g.start[0] - ox, g.start[1] - oy));
+    }
+    g.ink.items = g.before.map(function (it, i) { return sel.ids.has(i) ? transform(it, ox, oy, k, dx, dy) : it; });
+    redraw();
+  }
+  function selectLasso(g) {
+    var ids = new Set();
+    g.ink.items.forEach(function (it, i) {
+      if (!it.p) { // text box or template object: its middle must be inside the loop
+        var b = bbox(it);
+        if (inPoly((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, g.path)) ids.add(i);
+      } else {
+        var inside = 0, n = it.p.length / 2;
+        for (var j = 0; j < it.p.length; j += 2) if (inPoly(it.p[j], it.p[j + 1], g.path)) inside++;
+        if (inside * 2 >= n) ids.add(i); // at least half of the stroke is inside the loop
+      }
+    });
+    sel = ids.size ? { slide: g.slide, ids: ids } : null;
+  }
+
+  // ---------- Text boxes ----------
+  var editing = null; // { el, slide, old (item being edited, or null for a new box), item (the working copy) }
+  function textTap(pt, z) {
+    finishEdit();
+    var items = inkOf(slides[cur]).items, hit = null, s = Math.round(TEXT_SIZE / z);
+    for (var i = items.length - 1; i >= 0 && !hit; i--) if (items[i].t === 'text' && hits(items[i], pt[0], pt[1], 0)) hit = items[i];
+    // A copy, so resizing while typing doesn't change the saved item (undo keeps the old one).
+    var it = hit ? transform(hit, 0, 0, 1, 0, 0) : { t: 'text', x: pt[0], y: pt[1] - s * 0.6, s: s, f: font, c: colour, v: '' };
+    var el = textEl(it);
+    el.classList.add('lj-editing');
+    el.contentEditable = 'plaintext-only';
+    el.addEventListener('blur', finishEdit);
+    el.addEventListener('input', drawLive); // keep the resize dot at the corner as the text grows
+    editing = { el: el, slide: slides[cur], old: hit, item: it };
+    textLayer.appendChild(el);
+    redraw(); // hides the old copy of the box being edited
+    drawLive();
+    el.focus();
+    var r = document.createRange();
+    r.selectNodeContents(el);
+    r.collapse(false);
+    getSelection().removeAllRanges();
+    getSelection().addRange(r);
+  }
+  function finishEdit() {
+    if (!editing) return;
+    var ed = editing, ink = inkOf(ed.slide), v = ed.el.innerText.replace(/\n$/, '');
+    editing = null;
+    ed.el.remove();
+    var items = ink.items.filter(function (it) { return it !== ed.old; });
+    var it = ed.item;
+    it.v = v;
+    if (ed.old && v === ed.old.v && it.s === ed.old.s) redraw(); // unchanged
+    else if (v.trim()) commit(ink, ed.old ? ink.items.map(function (x) { return x === ed.old ? it : x; }) : items.concat([it]));
+    else if (ed.old) commit(ink, items);                          // emptied: remove the box
+    else redraw();                                                // new box left empty
+    drawLive();
+  }
+  function textHandle() { // bottom-right corner of the box being typed in, just outside its dashed outline
+    return [editing.item.x + editing.el.offsetWidth + 9, editing.item.y + editing.el.offsetHeight + 9];
+  }
+  function textResize(g, pt) {
+    var it = editing && editing.item;
+    if (!it) return;
+    var k = Math.hypot(pt[0] - it.x, pt[1] - it.y) / Math.hypot(g.start[0] - it.x, g.start[1] - it.y);
+    it.s = Math.max(2, Math.round(g.s0 * k));
+    editing.el.style.font = it.s + 'px/1.2 ' + FONTS[it.f];
+  }
+
+  // ---------- Toolbar ----------
+  // 24×24 line icons, drawn in the button's text colour.
+  var ICONS = {
+    pen: '<path d="M4 20l1-4.5L15.5 5a2.1 2.1 0 0 1 3 3L8 18.5 4 20z"/><path d="M13.5 7l3 3"/>',
+    hl: '<path d="M7 14.5L15.5 6l3.5 3.5L10.5 18H7v-3.5z"/><path d="M13 8.5l3.5 3.5"/><path class="lj-hlline" d="M4 21h9" stroke-width="3"/>',
+    text: '<path d="M5 7V5h14v2"/><path d="M12 5v14"/><path d="M9 19h6"/>',
+    select: '<path d="M12 4c4.4 0 8 2.7 8 6s-3.6 6-8 6-8-2.7-8-6 3.6-6 8-6z" stroke-dasharray="3 3"/><path d="M8 15.5c-1 2-.5 4.5 2 4.5"/>',
+    undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
+    group: '<circle cx="9" cy="8" r="3"/><path d="M3.5 20c0-3.3 2.5-5.5 5.5-5.5s5.5 2.2 5.5 5.5"/><circle cx="17" cy="9" r="2.4"/><path d="M15.5 14.4c2.8.1 5 2 5 5"/>',
+    hand: '<path d="M8 13V6a1.5 1.5 0 0 1 3 0v5"/><path d="M11 11V4.5a1.5 1.5 0 0 1 3 0V11"/><path d="M14 11V6a1.5 1.5 0 0 1 3 0v7.5c0 4-2.5 7-6.5 7-3 0-4.8-1.6-6-4l-1.8-3.6a1.5 1.5 0 0 1 2.6-1.4L8 14"/>',
+    more: '<circle cx="5" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="19" cy="12" r="1.3" fill="currentColor"/>',
+    prev: '<path d="M15 5l-7 7 7 7"/>', next: '<path d="M9 5l7 7-7 7"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>', minus: '<path d="M5 12h14"/>',
+    home: '<path d="M3 11.5L12 4l9 7.5"/><path d="M5.5 10v10h4.5v-6h4v6h4.5V10"/>',
+    fit: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+    close: '<path d="M6 6l12 12M18 6L6 18"/>',
+    clear: '<path d="M4 20h16"/><path d="M14.5 4.5l4 4L10 17H6v-4l8.5-8.5z"/>',
+    trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+    camera: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
+    newboard: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M12 8v8M8 12h8"/>',
+    delboard: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9l6 6M15 9l-6 6"/>',
+    flip: '<path d="M7 7h12l-3-3M17 17H5l3 3"/>'
+  };
+  function icon(n) {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + ICONS[n] + '</svg>';
+  }
+  var ERASER = '<svg viewBox="0 0 24 24"><g transform="rotate(-35 12 12)"><rect x="2" y="7.5" width="20" height="9" rx="2.5" fill="#f4a3bf"/>' +
+    '<path d="M12 7.5h7.5A2.5 2.5 0 0 1 22 10v4a2.5 2.5 0 0 1-2.5 2.5H12z" fill="#4a7fd6"/></g></svg>';
+  function b(attrs, label, inner) { return '<button class="lj-btn" ' + attrs + ' aria-label="' + label + '">' + inner + '</button>'; }
+  function sw(attr, c, label) { return '<button class="lj-sw" ' + attr + '="' + c + '" style="background:' + c + '" aria-label="' + (label || 'Colour ' + c) + '"></button>'; }
+  function mi(attrs, ic, label) { return '<button class="lj-mi" ' + attrs + '>' + icon(ic) + label + '</button>'; }
+  var bar = document.createElement('div');
+  bar.className = 'lj-bar';
+  bar.innerHTML =
+    '<div class="lj-cap lj-tools">' +
+      '<div class="lj-wrap">' + b('data-tool="pen"', 'Pen (tap again for colours and sizes)', icon('pen') + '<span class="lj-badge"></span>') +
+        '<div class="lj-pop lj-opts"><h4>Colour</h4>' +
+          COLOURS.map(function (c) { return sw('data-colour', c); }).join('') +
+          '<div class="lj-row">' + SIZES.map(function (w) {
+            return '<button class="lj-chip" data-size="' + w + '" aria-label="Thickness ' + w + '"><i style="width:' + (w + 4) + 'px;height:' + (w + 4) + 'px"></i></button>';
+          }).join('') + '</div>' +
+        '</div></div>' +
+      '<div class="lj-wrap">' + b('data-tool="hl"', 'Highlighter (tap again for colours)', icon('hl')) +
+        '<div class="lj-pop lj-hlopts"><h4>Highlighter</h4>' + HL_COLOURS.map(function (c) { return sw('data-hl', c); }).join('') + '</div></div>' +
+      '<div class="lj-wrap">' + b('data-tool="text"', 'Text (tap again for fonts)', icon('text')) +
+        '<div class="lj-pop lj-fonts"><h4>Font</h4>' +
+          Object.keys(FONTS).map(function (f) {
+            return '<button class="lj-chip" data-font="' + f + '" style="font-family:' + FONTS[f].replace(/"/g, '&quot;') + '" aria-label="' + f + ' font">Aa</button>';
+          }).join('') +
+        '</div></div>' +
+      '<div class="lj-wrap">' + b('data-tool="eraser"', 'Eraser (tap again for part or whole stroke)', ERASER) +
+        '<div class="lj-pop lj-menu" style="width:250px">' +
+          '<button class="lj-mi" data-erase="part">Rub out part</button><button class="lj-mi" data-erase="whole">Whole stroke</button>' +
+        '</div></div>' +
+      b('data-tool="select"', 'Select (draw a loop around things)', icon('select')) +
+      '<span class="lj-sep"></span>' +
+      b('data-act="undo"', 'Undo (hold for redo)', icon('undo')) +
+      b('data-act="group"', 'Group mode: every finger draws', icon('group')) +
+      b('data-tool="hand" data-wb', 'Hand: drag the whiteboard', icon('hand')) +
+      '<div class="lj-wrap">' + b('data-act="more"', 'More', icon('more')) +
+        '<div class="lj-pop lj-menu lj-more">' +
+          '<div class="lj-sub" data-wb><h4>Background</h4>' +
+            '<div class="lj-seg">' + [['blank', 'Blank'], ['lines', 'Lines'], ['handwriting-lines', 'Handwriting'], ['grid', 'Grid']].map(function (t) {
+              return '<button data-bg="' + t[0] + '">' + t[1] + '</button>';
+            }).join('') + '</div>' +
+            '<div class="lj-boards">' + BOARDS.map(function (c) { return sw('data-boardc', c[0], c[1] + ' board'); }).join('') + '</div>' +
+            '<div class="lj-row">' + [['ten-frame', 'Ten frame'], ['number-line', 'Number line'], ['hundred-chart', 'Hundred chart']].map(function (o) {
+              return '<button class="lj-chip" data-obj="' + o[0] + '">+ ' + o[1] + '</button>';
+            }).join('') + '</div>' +
+          '</div><hr data-wb>' +
+          mi('data-act="clear"', 'clear', 'Clear slide') +
+          mi('data-act="picture"', 'camera', 'Save as picture') +
+          mi('data-act="newboard"', 'newboard', 'New whiteboard') +
+          mi('data-act="delboard" data-popup', 'delboard', 'Delete this whiteboard') +
+          mi('data-act="flip"', 'flip', 'Flip side') +
+          '<hr><button class="lj-mi lj-danger" data-act="clearall">' + icon('trash') + 'Clear all ink…</button>' +
+        '</div></div>' +
+    '</div>' +
+    '<div class="lj-cap"><button class="lj-btn lj-fab" data-act="toggle" aria-label="Pen tools">' + icon('pen') + '</button></div>' +
+    '<div class="lj-cap lj-nav">' +
+      b('data-go="-1"', 'Previous slide', icon('prev')) + b('data-go="1"', 'Next slide', icon('next')) +
+      '<span class="lj-sep" data-wb></span>' +
+      b('data-zoom="in" data-wb', 'Zoom in', icon('plus')) + b('data-zoom="out" data-wb', 'Zoom out', icon('minus')) +
+      b('data-zoom="home" data-wb', 'Home: back to the start view', icon('home')) + b('data-zoom="fit" data-wb', 'Fit all: show everything', icon('fit')) +
+    '</div>';
+  document.body.appendChild(bar);
+  function $(s) { return bar.querySelector(s); }
+  var prev = $('[data-go="-1"]'), next = $('[data-go="1"]'), menu = $('.lj-more'), fab = $('[data-act="toggle"]');
+  var pops = Array.prototype.slice.call(bar.querySelectorAll('.lj-pop'));
+
+  function showPop(pop) { // one pop-up at a time; null closes them
+    pops.forEach(function (p) { p.classList.toggle('lj-show', p === pop); });
+  }
+  function togglePop(pop) { showPop(pop.classList.contains('lj-show') ? null : pop); }
+  function setTool(t) {
+    finishEdit();
+    sel = null;
+    tool = t;
+    stage.classList.toggle('lj-inking', !!tool);
+    stage.classList.toggle('lj-texting', tool === 'text');
+    stage.classList.toggle('lj-panning', tool === 'hand');
+    Array.prototype.forEach.call(bar.querySelectorAll('[data-tool]'), function (x) { x.classList.toggle('lj-on', x.dataset.tool === tool); });
+    fab.classList.toggle('lj-on', !!tool);
+    drawLive();
+  }
+  function setOpen(open) {
+    bar.classList.toggle('lj-open', open);
+    fab.innerHTML = icon(open ? 'close' : 'pen');
+    showPop(null);
+    setTool(open ? 'pen' : null);
+  }
+  function showChoices() {
+    $('.lj-badge').style.background = colour;
+    $('.lj-hlline').style.stroke = hlColour;
+    var s = slides[cur], bg = s && s.getAttribute('data-whiteboard'), bc = s && boardColour(s);
+    Array.prototype.forEach.call(bar.querySelectorAll('.lj-pop button'), function (x) {
+      var o = x.dataset;
+      x.classList.toggle('lj-on', o.colour === colour || +o.size === size || o.hl === hlColour || o.font === font ||
+        o.erase === (eraseWhole ? 'whole' : 'part') || (!!o.bg && o.bg === bg) || (!!o.boardc && o.boardc === bc));
+    });
+  }
+
+  // Keep focus off toolbar buttons, or a clicker's Enter/Space would "press" them as well as change slide.
+  // (This also stops a mouse click on the toolbar ending a text box edit.)
+  bar.addEventListener('mousedown', function (e) { e.preventDefault(); });
+  bar.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+  // Undo: tap = undo, hold = redo.
+  var holdTimer = 0, held = false, undoBtn = $('[data-act="undo"]');
+  undoBtn.addEventListener('pointerdown', function () {
+    held = false;
+    holdTimer = setTimeout(function () { held = true; redo(); }, LONG_PRESS);
+  });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (t) {
+    undoBtn.addEventListener(t, function () { clearTimeout(holdTimer); });
+  });
+
+  bar.addEventListener('click', function (e) {
+    var t = e.target.closest('button');
+    if (!t) return;
+    var d = t.dataset;
+    if (d.go) return go(cur + +d.go);
+    if (d.zoom) return zoomCmd(d.zoom);
+    if (d.tool) {
+      var pop = t.parentNode.classList.contains('lj-wrap') ? t.nextElementSibling : null; // this tool's own pop-up, if it has one
+      if (tool === d.tool && pop) togglePop(pop);
+      else { showPop(null); setTool(d.tool); }
+      return;
+    }
+    if (d.colour) colour = d.colour;
+    if (d.size) size = +d.size;
+    if (d.hl) hlColour = d.hl;
+    if (d.font) font = d.font;
+    if (d.erase) { eraseWhole = d.erase === 'whole'; showPop(null); }
+    if (d.colour || d.size || d.hl || d.font || d.erase) return showChoices();
+    if (d.bg) return setBackground(d.bg);          // the menu stays open, so you can try a few
+    if (d.boardc) return setBoardColour(d.boardc);
+    if (d.obj) {
+      showPop(null);
+      finishEdit();
+      var ink = inkOf(slides[cur]);
+      return commit(ink, ink.items.concat([newObj(d.obj, viewOf(slides[cur]))]));
+    }
+    if (menu.contains(t)) showPop(null);
+    switch (d.act) {
+      case 'toggle': return setOpen(!bar.classList.contains('lj-open'));
+      case 'undo': if (held) held = false; else undo(); return;
+      case 'group': group = !group; return t.classList.toggle('lj-on', group);
+      case 'more': return togglePop(menu);
+      case 'clear': return clearSlide();
+      case 'clearall': return clearAll();
+      case 'picture': return savePicture();
+      case 'newboard': return newBoard();
+      case 'delboard': return deleteBoard();
+      case 'flip': return bar.classList.toggle('lj-right');
+    }
+  });
+
+  // ---------- Navigation ----------
+  var cur = -1;
+  function navState() { // buttons that depend on which slide is showing
+    var s = slides[cur];
+    prev.disabled = cur === 0;
+    next.disabled = cur === slides.length - 1;
+    bar.classList.toggle('lj-board', isBoard(s));
+    bar.classList.toggle('lj-popup', !!s.ljPopup);
+    if (tool === 'hand' && !isBoard(s)) setTool('pen');
+    matchPen();
+    showChoices();
+  }
+  function go(i) {
+    i = Math.max(0, Math.min(slides.length - 1, i));
+    if (i === cur) return;
+    finishEdit();
+    sel = null;
+    if (slides[cur]) slides[cur].classList.remove('lj-current');
+    cur = i;
+    slides[cur].classList.add('lj-current');
+    navState();
+    redraw();
+    drawLive();
+  }
+
+  var KEYS = { ArrowRight: 1, ArrowDown: 1, PageDown: 1, ' ': 1, Enter: 1, ArrowLeft: -1, ArrowUp: -1, PageUp: -1 };
+  addEventListener('keydown', function (e) {
+    var t = e.target;
+    if (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) { // typing in a text box: slide keys don't apply
+      if (e.key === 'Escape') { if (editing && t === editing.el) finishEdit(); else t.blur(); }
+      return;
+    }
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.key === 'Escape') return setOpen(false);
+    var d = KEYS[e.key];
+    if (!d) return;
+    e.preventDefault();
+    go(cur + d);
+  });
+
+  // One slide per wheel movement: a burst of wheel events (or trackpad momentum) counts once.
+  var lastWheel = -Infinity;
+  addEventListener('wheel', function (e) {
+    if (e.ctrlKey || !e.deltaY || editing) return; // Ctrl+wheel is browser zoom
+    var quiet = e.timeStamp - lastWheel > WHEEL_GAP;
+    lastWheel = e.timeStamp;
+    if (quiet) go(cur + (e.deltaY > 0 ? 1 : -1));
+  }, { passive: true });
+
+  addEventListener('resize', fit);
+  go(0);
+  fit();
+})();
