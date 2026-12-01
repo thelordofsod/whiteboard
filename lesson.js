@@ -3,7 +3,8 @@
    Stage 2: toolbar, pen, first-contact-only, ink per slide with undo/redo.
    Stage 3: ink saved to the laptop (IndexedDB) per lesson, ⋯ menu, clear slide / clear all, save as picture.
    Stage 4: highlighter, eraser, select/lasso, Group mode, text boxes.
-   Stage 5: whiteboard slides — infinite canvas, Hand, zoom, Home, Fit all, templates, pop-up New whiteboard. */
+   Stage 5: whiteboard slides — infinite canvas, Hand, zoom, Home, Fit all, templates, pop-up New whiteboard.
+   Stage 7: step reveal (.step), reveal buttons (data-reveal), jump links (data-goto), lesson:slide event. See DECK-SPEC.md. */
 (function () {
   'use strict';
   var W = 1600, H = 1000;
@@ -68,6 +69,7 @@
     '.lj-stage{position:absolute;left:0;top:0;width:' + W + 'px;height:' + H + 'px;transform-origin:0 0;overflow:hidden;background:#fff}' +
     '.lj-stage>.slide{position:absolute;inset:0;width:' + W + 'px;height:' + H + 'px;box-sizing:border-box;margin:0}' +
     '.lj-stage>.slide:not(.lj-current){display:none!important}' +
+    '.lj-stage .step:not(.lj-shown){visibility:hidden}' +
     '.lj-stage.lj-inking{touch-action:none;user-select:none;-webkit-user-select:none}' +
     '.lj-ink,.lj-texts{position:absolute;left:0;top:0;width:' + W + 'px;height:' + H + 'px;pointer-events:none;z-index:2147483000;transform-origin:0 0}' +
     '.lj-text{position:absolute;white-space:pre;line-height:1.2;margin:0;padding:0;outline:none;min-width:8px;user-select:text;-webkit-user-select:text}' +
@@ -1041,7 +1043,7 @@
     var t = e.target.closest('button');
     if (!t) return;
     var d = t.dataset;
-    if (d.go) return go(cur + +d.go);
+    if (d.go) return step(+d.go);
     if (d.zoom) return zoomCmd(d.zoom);
     if (d.tool) {
       var pop = t.parentNode.classList.contains('lj-wrap') ? t.nextElementSibling : null; // this tool's own pop-up, if it has one
@@ -1083,7 +1085,9 @@
   function navState() { // buttons that depend on which slide is showing
     var s = slides[cur];
     prev.disabled = cur === 0;
-    next.disabled = cur === slides.length - 1;
+    var left = steps(s, false).length;
+    next.disabled = cur === slides.length - 1 && !left;
+    [].forEach.call(s.querySelectorAll('[data-reveal]'), function (b) { b.disabled = !left; });
     bar.classList.toggle('lj-board', isBoard(s));
     bar.classList.toggle('lj-popup', !!s.ljPopup);
     if (tool === 'hand' && !isBoard(s)) setTool('pen');
@@ -1101,7 +1105,27 @@
     navState();
     redraw();
     drawLive();
+    document.dispatchEvent(new CustomEvent('lesson:slide', { detail: { slide: slides[cur], index: cur } }));
   }
+  function steps(s, shown) {
+    return [].filter.call(s.querySelectorAll('.step'), function (e) { return e.classList.contains('lj-shown') === shown; });
+  }
+  // Next shows the slide's next hidden step; Previous hides the last shown one. With none left, the slide changes.
+  function step(d) {
+    var list = steps(slides[cur], d < 0);
+    if (!list.length) return go(cur + d);
+    list[d > 0 ? 0 : list.length - 1].classList.toggle('lj-shown', d > 0);
+    navState();
+  }
+  // Slide content: data-reveal buttons show the next step; data-goto="id" jumps to that slide.
+  // Touch taps while a tool is selected never get here (they draw instead).
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest && e.target.closest('.lj-current [data-reveal], .lj-current [data-goto]');
+    if (!t) return;
+    if (t.hasAttribute('data-reveal')) { if (steps(slides[cur], false).length) step(1); return; }
+    var i = slides.indexOf(document.getElementById(t.getAttribute('data-goto')));
+    if (i >= 0) go(i);
+  });
 
   var KEYS = { ArrowRight: 1, ArrowDown: 1, PageDown: 1, ' ': 1, Enter: 1, ArrowLeft: -1, ArrowUp: -1, PageUp: -1 };
   addEventListener('keydown', function (e) {
@@ -1115,7 +1139,7 @@
     var d = KEYS[e.key];
     if (!d) return;
     e.preventDefault();
-    go(cur + d);
+    step(d);
   });
 
   // One slide per wheel movement: a burst of wheel events (or trackpad momentum) counts once.
@@ -1124,7 +1148,7 @@
     if (e.ctrlKey || !e.deltaY || editing) return; // Ctrl+wheel is browser zoom
     var quiet = e.timeStamp - lastWheel > WHEEL_GAP;
     lastWheel = e.timeStamp;
-    if (quiet) go(cur + (e.deltaY > 0 ? 1 : -1));
+    if (quiet) step(e.deltaY > 0 ? 1 : -1);
   }, { passive: true });
 
   addEventListener('resize', fit);
