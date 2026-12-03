@@ -4,7 +4,8 @@
    Stage 3: ink saved to the laptop (IndexedDB) per lesson, ⋯ menu, clear slide / clear all, save as picture.
    Stage 4: highlighter, eraser, select/lasso, Group mode, text boxes.
    Stage 5: whiteboard slides — infinite canvas, Hand, zoom, Home, Fit all, templates, pop-up New whiteboard.
-   Stage 7: step reveal (.step), reveal buttons (data-reveal), jump links (data-goto), lesson:slide event. See DECK-SPEC.md. */
+   Stage 7: step reveal (.step), reveal buttons (data-reveal), jump links (data-goto), lesson:slide event. See DECK-SPEC.md.
+   Later: eraser sizes and Clear page in the eraser pop-up; countdown timer (⋯ menu), shown in the top corner away from the toolbar. */
 (function () {
   'use strict';
   var W = 1600, H = 1000;
@@ -12,7 +13,8 @@
   var LONG_PRESS = 500;  // ms holding Undo before it does Redo
   var MIN_STEP = 3;      // screen-stage px; closer touch points are dropped to remove jitter. Raise for smoother, lower for more detail.
   var SAVE_DELAY = 500;  // ms after the last change before ink is written to storage
-  var ERASE_R = 16;      // eraser radius, stage px
+  var ERASE_SIZES = [16, 32, 56]; // eraser radius, stage px: medium, large, extra large
+  var TIMER_PRESETS = [1, 2, 3, 5, 10]; // minutes
   var GRAB = 40;         // how close (stage px) a touch must be to a handle
   var HL_SIZE = 30, HL_ALPHA = 0.4;
   var TEXT_SIZE = 64;    // default text size, stage px
@@ -82,7 +84,7 @@
     '.lj-bar *{box-sizing:border-box}' +
     '.lj-bar.lj-right{left:auto;right:16px;align-items:flex-end}' +
     '.lj-bar:not(.lj-board) [data-wb],.lj-bar:not(.lj-popup) [data-popup]{display:none!important}' +
-    '.lj-cap,.lj-pop{pointer-events:auto;background:#fff;box-shadow:0 8px 28px rgba(0,0,0,.18),0 0 0 1px rgba(0,0,0,.05)}' +
+    '.lj-cap,.lj-pop,.lj-timer{pointer-events:auto;background:#fff;box-shadow:0 8px 28px rgba(0,0,0,.18),0 0 0 1px rgba(0,0,0,.05)}' +
     '.lj-cap{display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:calc(var(--b) / 2 + 6px)}' +
     '.lj-tools{display:none}.lj-open .lj-tools{display:flex}' +
     '.lj-nav{flex-direction:row}.lj-bar:not(.lj-open) .lj-nav [data-wb]{display:none!important}' +
@@ -126,7 +128,18 @@
     '.lj-seg button.lj-on{background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);font-weight:600}' +
     '.lj-boards{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}' +
     '.lj-boards .lj-sw{width:100%;height:auto;aspect-ratio:1;border-radius:12px}' +
-    '.lj-sub .lj-row .lj-chip{flex:1;font-size:14px;padding:0 6px}';
+    '.lj-sub .lj-row .lj-chip{flex:1;font-size:14px;padding:0 6px}' +
+    '.lj-tlen{flex:1.3;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:600;font-variant-numeric:tabular-nums}' +
+    '.lj-sub .lj-row .lj-tgo{flex:1.6;background:#0a64d8;color:#fff;font-size:16px;font-weight:600}' +
+    // Countdown timer: top corner, away from the toolbar (top-right, or top-left when the toolbar is flipped right).
+    '.lj-timer{position:fixed;top:16px;right:16px;display:none;align-items:center;padding:4px 6px 4px 14px;border-radius:999px}' +
+    '.lj-right .lj-timer{right:auto;left:16px}' +
+    '.lj-timer.lj-show{display:flex}' +
+    '.lj-tt{border:0;background:none;color:inherit;cursor:pointer;padding:0 6px;font:700 64px/1.15 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}' +
+    '.lj-timer .lj-btn{width:40px;height:40px;opacity:.55}' +
+    '.lj-timer.lj-paused .lj-tt{opacity:.4}' +
+    '.lj-timer.lj-done{background:#d70015;color:#fff;animation:lj-flash 1s steps(1) infinite}' +
+    '@keyframes lj-flash{50%{background:#fff;color:#d70015}}';
   document.head.appendChild(css);
 
   // ---------- Stage ----------
@@ -662,7 +675,7 @@
   // ---------- Touch (and mouse) input ----------
   // Touch is handled while any tool is selected. The mouse never draws: it is only handled while the Text tool
   // (to place and edit text boxes) or the Hand (to move a whiteboard) is selected; otherwise it always reaches the slide.
-  var tool = null, colour = COLOURS[0], size = SIZES[1], hlColour = HL_COLOURS[0], font = 'sans', group = false, eraseWhole = false;
+  var tool = null, colour = COLOURS[0], size = SIZES[1], hlColour = HL_COLOURS[0], font = 'sans', group = false, eraseWhole = false, eraseR = ERASE_SIZES[0];
   var lives = new Map(); // pointerId -> gesture in progress
   var sel = null;        // { slide, ids: Set of item indexes } — the lasso selection
 
@@ -703,7 +716,7 @@
       g.s = tool === 'pen' ? { t: 'pen', c: colour, w: size / z, p: pt } : { t: 'hl', c: hlColour, w: HL_SIZE / z, p: pt };
     } else if (tool === 'eraser') {
       sel = null;
-      g.r = ERASE_R / z;
+      g.r = eraseR / z;
       erase(g, pt);
     } else if (tool === 'select') {
       g.z = z;
@@ -954,7 +967,12 @@
         '</div></div>' +
       '<div class="lj-wrap">' + b('data-tool="eraser"', 'Eraser (tap again for part or whole stroke)', ERASER) +
         '<div class="lj-pop lj-menu" style="width:250px">' +
+          '<div class="lj-sub"><h4>Size</h4><div class="lj-row">' + ERASE_SIZES.map(function (r, i) {
+            return '<button class="lj-chip" data-esize="' + r + '" aria-label="' + ['Medium', 'Large', 'Extra large'][i] + ' eraser">' +
+              '<i style="width:' + Math.round(r * 0.55) + 'px;height:' + Math.round(r * 0.55) + 'px"></i></button>';
+          }).join('') + '</div></div><hr>' +
           '<button class="lj-mi" data-erase="part">Rub out part</button><button class="lj-mi" data-erase="whole">Whole stroke</button>' +
+          '<hr><button class="lj-mi lj-danger" data-act="clear">' + icon('trash') + 'Clear page</button>' +
         '</div></div>' +
       b('data-tool="select"', 'Select (draw a loop around things)', icon('select')) +
       '<span class="lj-sep"></span>' +
@@ -972,6 +990,13 @@
               return '<button class="lj-chip" data-obj="' + o[0] + '">+ ' + o[1] + '</button>';
             }).join('') + '</div>' +
           '</div><hr data-wb>' +
+          '<div class="lj-sub"><h4>Timer</h4>' +
+            '<div class="lj-row">' + TIMER_PRESETS.map(function (m) {
+              return '<button class="lj-chip" data-tpreset="' + m * 60 + '">' + m + ' min</button>';
+            }).join('') + '</div>' +
+            '<div class="lj-row"><button class="lj-chip" data-tadj="-1" aria-label="Shorter">−</button><span class="lj-tlen"></span>' +
+              '<button class="lj-chip" data-tadj="1" aria-label="Longer">+</button><button class="lj-chip lj-tgo" data-act="timer">Start</button></div>' +
+          '</div><hr>' +
           mi('data-act="clear"', 'clear', 'Clear slide') +
           mi('data-act="picture"', 'camera', 'Save as picture') +
           mi('data-act="newboard"', 'newboard', 'New whiteboard') +
@@ -986,7 +1011,9 @@
       '<span class="lj-sep" data-wb></span>' +
       b('data-zoom="in" data-wb', 'Zoom in', icon('plus')) + b('data-zoom="out" data-wb', 'Zoom out', icon('minus')) +
       b('data-zoom="home" data-wb', 'Home: back to the start view', icon('home')) + b('data-zoom="fit" data-wb', 'Fit all: show everything', icon('fit')) +
-    '</div>';
+    '</div>' +
+    '<div class="lj-timer"><button class="lj-tt" data-act="timertap" aria-label="Timer: tap to pause or carry on"></button>' +
+      b('data-act="timerclose"', 'Close the timer', icon('close')) + '</div>';
   document.body.appendChild(bar);
   function $(s) { return bar.querySelector(s); }
   var prev = $('[data-go="-1"]'), next = $('[data-go="1"]'), menu = $('.lj-more'), fab = $('[data-act="toggle"]');
@@ -1016,11 +1043,12 @@
   function showChoices() {
     $('.lj-badge').style.background = colour;
     $('.lj-hlline').style.stroke = hlColour;
+    $('.lj-tlen').textContent = clock(tLen);
     var s = slides[cur], bg = s && s.getAttribute('data-whiteboard'), bc = s && boardColour(s);
     Array.prototype.forEach.call(bar.querySelectorAll('.lj-pop button'), function (x) {
       var o = x.dataset;
       x.classList.toggle('lj-on', o.colour === colour || +o.size === size || o.hl === hlColour || o.font === font ||
-        o.erase === (eraseWhole ? 'whole' : 'part') || (!!o.bg && o.bg === bg) || (!!o.boardc && o.boardc === bc));
+        o.erase === (eraseWhole ? 'whole' : 'part') || +o.tpreset === tLen || +o.esize === eraseR || (!!o.bg && o.bg === bg) || (!!o.boardc && o.boardc === bc));
     });
   }
 
@@ -1055,8 +1083,11 @@
     if (d.size) size = +d.size;
     if (d.hl) hlColour = d.hl;
     if (d.font) font = d.font;
+    if (d.esize) eraseR = +d.esize;
     if (d.erase) { eraseWhole = d.erase === 'whole'; showPop(null); }
-    if (d.colour || d.size || d.hl || d.font || d.erase) return showChoices();
+    if (d.colour || d.size || d.hl || d.font || d.erase || d.esize) return showChoices();
+    if (d.tpreset) { tLen = +d.tpreset; return showChoices(); } // the menu stays open to adjust or start
+    if (d.tadj) { tLen = nudge(tLen, +d.tadj); return showChoices(); }
     if (d.bg) return setBackground(d.bg);          // the menu stays open, so you can try a few
     if (d.boardc) return setBoardColour(d.boardc);
     if (d.obj) {
@@ -1065,7 +1096,7 @@
       var ink = inkOf(slides[cur]);
       return commit(ink, ink.items.concat([newObj(d.obj, viewOf(slides[cur]))]));
     }
-    if (menu.contains(t)) showPop(null);
+    if (t.closest('.lj-menu')) showPop(null); // the ⋯ menu and the eraser's Clear page
     switch (d.act) {
       case 'toggle': return setOpen(!bar.classList.contains('lj-open'));
       case 'undo': if (held) held = false; else undo(); return;
@@ -1077,8 +1108,58 @@
       case 'newboard': return newBoard();
       case 'delboard': return deleteBoard();
       case 'flip': return bar.classList.toggle('lj-right');
+      case 'timer': return timerStart();
+      case 'timertap': return timerTap();
+      case 'timerclose': return timerStop();
     }
   });
+
+  // ---------- Countdown timer ----------
+  // Set in the ⋯ menu. Tap the time to pause or carry on; × closes it. At 0:00 it chimes and flashes until tapped.
+  var timerEl = $('.lj-timer'), timeEl = $('.lj-tt');
+  var tLen = 300, tState = 'off', tEnd = 0, tLeft = 0, tTick = 0, audio = null; // tLen, tLeft: seconds; tEnd: Date.now() at 0:00
+  function clock(sec) { sec = Math.max(0, Math.ceil(sec)); return Math.floor(sec / 60) + ':' + ('0' + sec % 60).slice(-2); }
+  function nudge(len, d) { // 15 s steps up to a minute, then whole minutes; 0:15 to 60:00
+    var step = len < 60 || (len === 60 && d < 0) ? 15 : 60;
+    return Math.max(15, Math.min(3600, len + d * step));
+  }
+  function timerSet(state) {
+    tState = state;
+    timerEl.className = 'lj-timer' + (state === 'off' ? '' : ' lj-show') + (state === 'pause' ? ' lj-paused' : '') + (state === 'done' ? ' lj-done' : '');
+    clearInterval(tTick);
+    if (state === 'run') tTick = setInterval(timerShow, 200);
+    timerShow();
+  }
+  function timerShow() {
+    var left = tState === 'run' ? (tEnd - Date.now()) / 1000 : tState === 'pause' ? tLeft : 0;
+    if (tState === 'run' && left <= 0) { timerSet('done'); return chime(); }
+    timeEl.textContent = clock(left);
+  }
+  function timerStart() {
+    try { audio = audio || new AudioContext(); audio.resume(); } catch (e) { /* no sound */ } // made on a tap, so it may play later
+    tEnd = Date.now() + tLen * 1000;
+    timerSet('run');
+  }
+  function timerTap() {
+    if (tState === 'run') { tLeft = (tEnd - Date.now()) / 1000; timerSet('pause'); }
+    else if (tState === 'pause') { tEnd = Date.now() + tLeft * 1000; timerSet('run'); }
+    else timerStop();
+  }
+  function timerStop() { timerSet('off'); }
+  function chime() { // three soft rising bell notes
+    if (!audio) return;
+    [784, 988, 1319].forEach(function (f, i) {
+      var o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * 0.3;
+      o.type = 'sine';
+      o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.35, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 1.4);
+      o.connect(g).connect(audio.destination);
+      o.start(t);
+      o.stop(t + 1.5);
+    });
+  }
 
   // ---------- Navigation ----------
   var cur = -1;
