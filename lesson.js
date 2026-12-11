@@ -5,7 +5,8 @@
    Stage 4: highlighter, eraser, select/lasso, Group mode, text boxes.
    Stage 5: whiteboard slides — infinite canvas, Hand, zoom, Home, Fit all, templates, pop-up New whiteboard.
    Stage 7: step reveal (.step), reveal buttons (data-reveal), jump links (data-goto), lesson:slide event. See DECK-SPEC.md.
-   Later: eraser sizes and Clear page in the eraser pop-up; countdown timer (⋯ menu), shown in the top corner away from the toolbar. */
+   Later: eraser sizes and Clear page in the eraser pop-up; countdown timer (⋯ menu), shown in the top corner away from the toolbar.
+   Shapes tool: lines, arrows, shapes, callouts and flowchart boxes, drawn by dragging; callouts and boxes open a text box inside. */
 (function () {
   'use strict';
   var W = 1600, H = 1000;
@@ -30,6 +31,9 @@
   var DARK_BOARDS = ['#2f4f3a', '#1f2328']; // on these, lines turn pale and black pen switches to white
   var SIZES = [4, 8, 16]; // pen thickness in stage pixels
   var HL_COLOURS = ['#ffe600', '#4be04b', '#ff5fc8'];
+  var SHAPE_TAP = 20;       // screen px: a drag shorter than this is a tap, which places a shape at its usual size
+  var SHAPE_BOX = [260, 170]; // that usual size, screen px (circles, triangles and stars are square)
+  var SNAP = 6;             // degrees: lines this close to flat, upright or 45° snap to it
   var FONTS = {
     sans: '"Segoe UI", Arial, sans-serif',
     serif: 'Georgia, "Times New Roman", serif',
@@ -107,6 +111,10 @@
     '.lj-opts{grid-template-columns:repeat(7,40px)}' +
     '.lj-hlopts{grid-template-columns:repeat(3,40px)}' +
     '.lj-fonts{grid-template-columns:repeat(3,auto)}' +
+    // The shapes pop-up is tall, so it opens downwards from the top of its button.
+    '.lj-shapes{grid-template-columns:repeat(7,56px);bottom:auto;top:-6px}' +
+    '.lj-shapes .lj-chip{width:56px;height:56px;min-width:0;padding:0}' +
+    '.lj-shapes .lj-chip svg{width:32px;height:32px}' +
     '.lj-sw{width:40px;height:40px;border-radius:50%;border:0;padding:0;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(0,0,0,.15)}' +
     '.lj-sw.lj-on{box-shadow:0 0 0 3px #fff,0 0 0 6px #0a64d8}' +
     '.lj-row{grid-column:1/-1;display:flex;gap:8px}' +
@@ -243,6 +251,7 @@
   // ---------- Ink data ----------
   // Per slide: { items: [], undo: [], redo: [] }. Items (whiteboard slides: in board coordinates):
   //   stroke { t: 'pen' | 'hl', c: colour, w: width, p: [x, y, x, y, …] }   (stage 2–3 strokes have no t: treated as pen)
+  //          st: 1 marks a straight-edged stroke from the Shapes tool, drawn point to point with no smoothing
   //   text   { t: 'text', x, y, s: size, f: font, c: colour, v: text }
   //   object { t: 'obj', k: 'ten-frame' | 'number-line' | 'hundred-chart', x, y, s: scale }
   // Rule: ink.items is never changed in place — every change makes a new array, so undo just keeps the old arrays.
@@ -330,6 +339,12 @@
     ctx.lineWidth = s.w;
     ctx.beginPath();
     ctx.moveTo(p[0], p[1]);
+    if (s.st) { // shapes: sharp corners
+      for (i = 2; i < n; i += 2) ctx.lineTo(p[i], p[i + 1]);
+      if (n === 2) ctx.lineTo(p[0], p[1]);
+      ctx.stroke();
+      return;
+    }
     // Quadratic curves through the midpoints between points.
     for (i = 2; i < n - 2; i += 2) ctx.quadraticCurveTo(p[i], p[i + 1], (p[i] + p[i + 2]) / 2, (p[i + 1] + p[i + 3]) / 2);
     ctx.lineTo(p[n - 2], p[n - 1]); // a single point becomes a dot (round cap)
@@ -432,6 +447,7 @@
     lives.forEach(function (g) {
       if (g.slide !== slide) return;
       if (g.s) drawStroke(c, g.s);
+      if (g.geom) g.geom.strokes.forEach(function (pts) { drawStroke(c, { c: g.c, w: g.w, st: 1, p: flat(pts) }); });
       if (g.kind === 'lasso') {
         dashed('#2f6fe0');
         c.beginPath();
@@ -721,6 +737,9 @@
     } else if (tool === 'select') {
       g.z = z;
       selectDown(g, pt);
+    } else if (tool === 'shape') { // pen colour and thickness, like the pen
+      finishEdit();
+      g.kind = 'shape'; g.start = pt; g.z = z; g.c = colour; g.w = size / z;
     }
     stage.setPointerCapture(e.pointerId);
     lives.set(e.pointerId, g);
@@ -747,6 +766,7 @@
         if (Math.hypot(q[0] - p[p.length - 2], q[1] - p[p.length - 1]) >= MIN_STEP / v.z) p.push(q[0], q[1]);
       } else if (g.at) erase(g, q);
       else if (g.kind === 'textsize') textResize(g, q);
+      else if (g.kind === 'shape') shapeMove(g, q);
       else if (g.kind) selectMove(g, q);
     });
     drawLive();
@@ -759,6 +779,7 @@
     if (!g) return;
     lives.delete(e.pointerId);
     if (g.s) commit(g.ink, g.ink.items.concat([g.s]));
+    else if (g.kind === 'shape') shapeDone(g);
     else if (g.kind === 'lasso') selectLasso(g);
     else if (g.ink.items !== g.before) { // eraser, move, resize: one undo step for the whole gesture
       g.ink.undo.push(g.before);
@@ -873,14 +894,22 @@
     var items = inkOf(slides[cur]).items, hit = null, s = Math.round(TEXT_SIZE / z);
     for (var i = items.length - 1; i >= 0 && !hit; i--) if (items[i].t === 'text' && hits(items[i], pt[0], pt[1], 0)) hit = items[i];
     // A copy, so resizing while typing doesn't change the saved item (undo keeps the old one).
-    var it = hit ? transform(hit, 0, 0, 1, 0, 0) : { t: 'text', x: pt[0], y: pt[1] - s * 0.6, s: s, f: font, c: colour, v: '' };
+    openText(hit ? transform(hit, 0, 0, 1, 0, 0) : { t: 'text', x: pt[0], y: pt[1] - s * 0.6, s: s, f: font, c: colour, v: '' }, hit);
+  }
+  // Starts typing in text item `it` (a new one, or a copy of `old`). With `centre` ([x, y]), the box stays centred
+  // on that point as it grows: used for the text inside a callout or flowchart box.
+  function openText(it, old, centre) {
     var el = textEl(it);
     el.classList.add('lj-editing');
     el.contentEditable = 'plaintext-only';
     el.addEventListener('blur', finishEdit);
-    el.addEventListener('input', drawLive); // keep the resize dot at the corner as the text grows
-    editing = { el: el, slide: slides[cur], old: hit, item: it };
+    el.addEventListener('input', function () { // keep the resize dot at the corner as the text grows
+      if (editing && editing.centre) centreText(el, it, editing.centre);
+      drawLive();
+    });
+    editing = { el: el, slide: slides[cur], old: old, item: it, centre: centre };
     textLayer.appendChild(el);
+    if (centre) centreText(el, it, centre);
     redraw(); // hides the old copy of the box being edited
     drawLive();
     el.focus();
@@ -889,6 +918,12 @@
     r.collapse(false);
     getSelection().removeAllRanges();
     getSelection().addRange(r);
+  }
+  function centreText(el, it, c) {
+    it.x = r1(c[0] - el.offsetWidth / 2);
+    it.y = r1(c[1] - el.offsetHeight / 2);
+    el.style.left = it.x + 'px';
+    el.style.top = it.y + 'px';
   }
   function finishEdit() {
     if (!editing) return;
@@ -910,9 +945,132 @@
   function textResize(g, pt) {
     var it = editing && editing.item;
     if (!it) return;
+    editing.centre = null; // resized by hand: it now grows from its top-left corner like any text box
     var k = Math.hypot(pt[0] - it.x, pt[1] - it.y) / Math.hypot(g.start[0] - it.x, g.start[1] - it.y);
     it.s = Math.max(2, Math.round(g.s0 * k));
     editing.el.style.font = it.s + 'px/1.2 ' + FONTS[it.f];
+  }
+
+  // ---------- Shapes ----------
+  // Drag on the board to draw one: lines and arrows go from where the finger lands to where it lifts; other shapes
+  // fill the box between those two points. Every shape is saved as ordinary pen ink (marked st: 1 for sharp corners),
+  // so the eraser, Select, undo, saving and Save as picture all work on it. Callouts and flowchart boxes then open
+  // a text box in their middle.
+  var SHAPES = {
+    line: 'Line', arrow: 'Arrow', arrow2: 'Double-headed arrow', rect: 'Rectangle', circle: 'Circle', triangle: 'Triangle', star: 'Star',
+    speech: 'Speech bubble', thought: 'Thought bubble',
+    fstart: 'Start or end', fstep: 'Step', fask: 'Question', farrow: 'Arrow'
+  };
+  var LINE_SHAPES = { line: 1, arrow: 1, arrow2: 1, farrow: 1 };
+  var SQUARE_SHAPES = { circle: 1, triangle: 1, star: 1 };
+  var shape = 'rect';
+  function r1(v) { return Math.round(v * 10) / 10; }
+  function flat(pts) { // [[x, y], …] → [x, y, x, y, …], rounded like touch points
+    var out = [];
+    pts.forEach(function (q) { out.push(r1(q[0]), r1(q[1])); });
+    return out;
+  }
+  function arcPts(out, cx, cy, rx, ry, a0, a1, n) { // adds n + 1 points along an ellipse arc, angles in radians
+    for (var i = 0; i <= n; i++) {
+      var a = a0 + (a1 - a0) * i / n;
+      out.push([cx + rx * Math.cos(a), cy + ry * Math.sin(a)]);
+    }
+    return out;
+  }
+  // A rounded rectangle, clockwise from the top-left; `bottom` (optional) adds points along the bottom edge, right to left.
+  function roundRect(x0, y0, x1, y1, r, bottom) {
+    var o = [], P = Math.PI;
+    r = Math.min(r, (x1 - x0) / 2, (y1 - y0) / 2);
+    arcPts(o, x1 - r, y0 + r, r, r, -P / 2, 0, 8);
+    arcPts(o, x1 - r, y1 - r, r, r, 0, P / 2, 8);
+    if (bottom) Array.prototype.push.apply(o, bottom);
+    arcPts(o, x0 + r, y1 - r, r, r, P / 2, P, 8);
+    arcPts(o, x0 + r, y0 + r, r, r, P, P * 1.5, 8);
+    o.push(o[0]);
+    return o;
+  }
+  function boxPts(x0, y0, x1, y1) { return [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]; }
+  // Lines snap to flat, upright or 45° when they are within SNAP degrees of it.
+  function snapEnd(a, b) {
+    var dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy), ang = Math.atan2(dy, dx), q = Math.PI / 4;
+    var near = Math.round(ang / q) * q;
+    if (Math.abs(ang - near) > SNAP * Math.PI / 180) return b;
+    return [a[0] + len * Math.cos(near), a[1] + len * Math.sin(near)];
+  }
+  // Points of an arrowhead at `tip`, pointing away from `from`.
+  function head(from, tip, w, z) {
+    var len = Math.hypot(tip[0] - from[0], tip[1] - from[1]), h = Math.min(Math.max(24 / z, w * 3.5), len * 0.45);
+    var ang = Math.atan2(tip[1] - from[1], tip[0] - from[0]), spread = 0.5; // radians either side
+    return [[tip[0] - h * Math.cos(ang - spread), tip[1] - h * Math.sin(ang - spread)],
+            [tip[0] - h * Math.cos(ang + spread), tip[1] - h * Math.sin(ang + spread)]];
+  }
+  // The shape k dragged from a to b, as a list of point lists (most shapes are one stroke; a thought bubble is three),
+  // plus `text`: where its text box goes ({ x, y } middle and h, the room it has), if it has one.
+  function shapeGeom(k, a, b, w, z) {
+    if (LINE_SHAPES[k]) {
+      b = snapEnd(a, b);
+      if (k === 'line') return { strokes: [[a, b]] };
+      var hb = head(a, b, w, z), line = [a, b, hb[0], b, hb[1]];
+      if (k === 'arrow2') {
+        var ha = head(b, a, w, z);
+        line = [ha[0], a, ha[1], a].concat(line.slice(1));
+      }
+      return { strokes: [line] };
+    }
+    var x0 = Math.min(a[0], b[0]), x1 = Math.max(a[0], b[0]), y0 = Math.min(a[1], b[1]), y1 = Math.max(a[1], b[1]);
+    var wd = x1 - x0, ht = y1 - y0, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, P = Math.PI, i, o;
+    var mid = { x: cx, y: cy, h: ht };
+    switch (k) {
+      case 'rect': return { strokes: [boxPts(x0, y0, x1, y1)] };
+      case 'fstep': return { strokes: [boxPts(x0, y0, x1, y1)], text: mid };
+      case 'fstart': return { strokes: [roundRect(x0, y0, x1, y1, Math.min(wd, ht) / 2)], text: mid };
+      case 'fask': return { strokes: [[[cx, y0], [x1, cy], [cx, y1], [x0, cy], [cx, y0]]], text: { x: cx, y: cy, h: ht / 2 } };
+      case 'circle': return { strokes: [arcPts([], cx, cy, wd / 2, ht / 2, -P / 2, P * 1.5, 72)] };
+      case 'triangle': return { strokes: [[[cx, y0], [x1, y1], [x0, y1], [cx, y0]]] };
+      case 'star': // five points, stretched to fill the box
+        o = [];
+        for (i = 0; i <= 10; i++) {
+          var r = i % 2 ? 0.42 : 1, ang = -P / 2 + i * P / 5;
+          o.push([Math.cos(ang) * r, Math.sin(ang) * r]);
+        }
+        var sx = Math.cos(P / 10), sy = Math.sin(3 * P / 10); // the unit star reaches x = ±sx and y = −1 to sy
+        return { strokes: [o.map(function (q) { return [x0 + (q[0] + sx) / (2 * sx) * wd, y0 + (q[1] + 1) / (sy + 1) * ht]; })] };
+      case 'speech': // rounded box in the top four-fifths, tail down to the bottom-left corner of the drag
+        var yb = y0 + ht * 0.78;
+        return { strokes: [roundRect(x0, y0, x1, yb, Math.min(wd, yb - y0) * 0.25,
+          [[x0 + wd * 0.42, yb], [x0 + wd * 0.12, y1], [x0 + wd * 0.26, yb]])], text: { x: cx, y: (y0 + yb) / 2, h: yb - y0 } };
+      case 'thought': // a cloud in the top three-quarters, then two small bubbles trailing to the bottom-left
+        var ey = y0 + ht * 0.37, rx = wd / 2, ry = ht * 0.37;
+        o = [];
+        for (i = 0; i <= 120; i++) {
+          var t = -P / 2 + i * 2 * P / 120, bump = 0.9 + 0.1 * Math.abs(Math.sin(t * 5)); // ten scallops
+          o.push([cx + rx * bump * Math.cos(t), ey + ry * bump * Math.sin(t)]);
+        }
+        var s1 = Math.min(wd, ht) * 0.07, s2 = s1 * 0.6;
+        return { strokes: [o,
+          arcPts([], x0 + wd * 0.22, y0 + ht * 0.82, s1, s1, 0, 2 * P, 24),
+          arcPts([], x0 + wd * 0.1, y1 - s2, s2, s2, 0, 2 * P, 16)], text: { x: cx, y: ey, h: ry * 1.4 } };
+    }
+    return { strokes: [] };
+  }
+  function shapeMove(g, pt) {
+    g.end = pt;
+    g.geom = shapeGeom(shape, g.start, pt, g.w, g.z);
+  }
+  function shapeDone(g) {
+    var a = g.start, b = g.end, k = shape, z = g.z;
+    if (!b || Math.hypot(b[0] - a[0], b[1] - a[1]) < SHAPE_TAP / z) { // a tap
+      if (LINE_SHAPES[k]) return;
+      var hw = (SQUARE_SHAPES[k] ? SHAPE_BOX[1] : SHAPE_BOX[0]) / 2 / z, hh = SHAPE_BOX[1] / 2 / z;
+      b = [a[0] + hw, a[1] + hh];
+      a = [a[0] - hw, a[1] - hh];
+    }
+    var geom = shapeGeom(k, a, b, g.w, z);
+    commit(g.ink, g.ink.items.concat(geom.strokes.map(function (pts) { return { t: 'pen', c: g.c, w: g.w, st: 1, p: flat(pts) }; })));
+    if (geom.text) { // type straight into it; tapping anywhere else leaves it empty
+      var s = Math.round(Math.max(24 / z, Math.min(TEXT_SIZE / z, geom.text.h * 0.3)));
+      openText({ t: 'text', x: geom.text.x, y: geom.text.y, s: s, f: font, c: g.c, v: '' }, null, [geom.text.x, geom.text.y]);
+    }
   }
 
   // ---------- Toolbar ----------
@@ -936,7 +1094,21 @@
     camera: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
     newboard: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M12 8v8M8 12h8"/>',
     delboard: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9l6 6M15 9l-6 6"/>',
-    flip: '<path d="M7 7h12l-3-3M17 17H5l3 3"/>'
+    flip: '<path d="M7 7h12l-3-3M17 17H5l3 3"/>',
+    // Shapes tool: one icon per shape (the button shows the one chosen).
+    line: '<path d="M5 19L19 5"/>',
+    arrow: '<path d="M5 19L19 5M10 5h9v9"/>',
+    arrow2: '<path d="M5 19L19 5M10 5h9v9M5 10v9h9"/>',
+    rect: '<rect x="3.5" y="6" width="17" height="12"/>',
+    circle: '<circle cx="12" cy="12" r="8.5"/>',
+    triangle: '<path d="M12 4l9 15.5H3z"/>',
+    star: '<path d="M12 3l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 16.8l-5.4 2.9 1.1-6.1-4.5-4.2 6.1-.8z"/>',
+    speech: '<path d="M6 4h12a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3h-7l-5 4v-4H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z"/>',
+    thought: '<ellipse cx="13" cy="9.5" rx="8" ry="6"/><circle cx="6" cy="18" r="1.8"/><circle cx="3" cy="21" r="1"/>',
+    fstart: '<rect x="2.5" y="7" width="19" height="10" rx="5"/>',
+    fstep: '<rect x="3.5" y="6" width="17" height="12"/><path d="M8 12h8"/>',
+    fask: '<path d="M12 2.5l9.5 9.5-9.5 9.5L2.5 12z"/>',
+    farrow: '<path d="M3 12h17M15 7l5 5-5 5"/>'
   };
   function icon(n) {
     return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + ICONS[n] + '</svg>';
@@ -963,6 +1135,15 @@
         '<div class="lj-pop lj-fonts"><h4>Font</h4>' +
           Object.keys(FONTS).map(function (f) {
             return '<button class="lj-chip" data-font="' + f + '" style="font-family:' + FONTS[f].replace(/"/g, '&quot;') + '" aria-label="' + f + ' font">Aa</button>';
+          }).join('') +
+        '</div></div>' +
+      '<div class="lj-wrap">' + b('data-tool="shape"', 'Shapes: lines, arrows, callouts and flowchart', icon(shape)) +
+        '<div class="lj-pop lj-shapes">' +
+          [['Shapes', ['line', 'arrow', 'arrow2', 'rect', 'circle', 'triangle', 'star']], ['Callouts', ['speech', 'thought']],
+           ['Flowchart', ['fstart', 'fstep', 'fask', 'farrow']]].map(function (row) {
+            return '<h4>' + row[0] + '</h4>' + row[1].map(function (k) {
+              return '<button class="lj-chip" data-shape="' + k + '" aria-label="' + SHAPES[k] + '" title="' + SHAPES[k] + '">' + icon(k) + '</button>';
+            }).join('');
           }).join('') +
         '</div></div>' +
       '<div class="lj-wrap">' + b('data-tool="eraser"', 'Eraser (tap again for part or whole stroke)', ERASER) +
@@ -1043,11 +1224,12 @@
   function showChoices() {
     $('.lj-badge').style.background = colour;
     $('.lj-hlline').style.stroke = hlColour;
+    $('[data-tool="shape"]').innerHTML = icon(shape);
     $('.lj-tlen').textContent = clock(tLen);
     var s = slides[cur], bg = s && s.getAttribute('data-whiteboard'), bc = s && boardColour(s);
     Array.prototype.forEach.call(bar.querySelectorAll('.lj-pop button'), function (x) {
       var o = x.dataset;
-      x.classList.toggle('lj-on', o.colour === colour || +o.size === size || o.hl === hlColour || o.font === font ||
+      x.classList.toggle('lj-on', o.colour === colour || +o.size === size || o.hl === hlColour || o.font === font || o.shape === shape ||
         o.erase === (eraseWhole ? 'whole' : 'part') || +o.tpreset === tLen || +o.esize === eraseR || (!!o.bg && o.bg === bg) || (!!o.boardc && o.boardc === bc));
     });
   }
@@ -1076,9 +1258,10 @@
     if (d.tool) {
       var pop = t.parentNode.classList.contains('lj-wrap') ? t.nextElementSibling : null; // this tool's own pop-up, if it has one
       if (tool === d.tool && pop) togglePop(pop);
-      else { showPop(null); setTool(d.tool); }
+      else { setTool(d.tool); showPop(d.tool === 'shape' ? pop : null); } // Shapes: choose one straight away
       return;
     }
+    if (d.shape) { shape = d.shape; showPop(null); return showChoices(); }
     if (d.colour) colour = d.colour;
     if (d.size) size = +d.size;
     if (d.hl) hlColour = d.hl;
