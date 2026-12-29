@@ -6,7 +6,8 @@
    Stage 5: whiteboard slides — infinite canvas, Hand, zoom, Home, Fit all, templates, pop-up New whiteboard.
    Stage 7: step reveal (.step), reveal buttons (data-reveal), jump links (data-goto), lesson:slide event. See DECK-SPEC.md.
    Later: eraser sizes and Clear page in the eraser pop-up; countdown timer (⋯ menu), shown in the top corner away from the toolbar.
-   Shapes tool: lines, arrows, shapes, callouts and flowchart boxes, drawn by dragging; callouts and boxes open a text box inside. */
+   Shapes tool: lines, arrows, shapes, callouts and flowchart boxes, drawn by dragging; callouts and boxes open a text box inside.
+   Tidy shapes: a switch that turns shapes sketched with the pen into neat ones. */
 (function () {
   'use strict';
   var W = 1600, H = 1000;
@@ -104,7 +105,7 @@
     '.lj-nav .lj-sep{width:1px;height:auto;margin:10px 4px}' +
     '.lj-wrap{position:relative;display:flex}' +
     // Pop-up cards open beside the column (or on its left when flipped), bottom-aligned with their button.
-    '.lj-pop{display:none;position:absolute;left:calc(100% + 20px);bottom:-6px;padding:14px;gap:10px;border-radius:22px}' +
+    '.lj-pop{display:none;position:absolute;z-index:1;left:calc(100% + 20px);bottom:-6px;padding:14px;gap:10px;border-radius:22px}' +
     '.lj-right .lj-pop{left:auto;right:calc(100% + 20px)}' +
     '.lj-pop.lj-show{display:grid}' +
     '.lj-pop h4{grid-column:1/-1;margin:0 4px;font-size:12px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:#6e6e73}' +
@@ -131,6 +132,11 @@
     '.lj-mi.lj-danger{color:#d70015}' +
     '.lj-menu hr{border:0;height:1px;background:#e5e5ea;margin:6px 10px}' +
     '.lj-sub{display:grid;gap:10px;padding:6px 8px 8px}' +
+    // Short screens (a laptop, or a scaled panel): the tools go in two columns, so the column never runs off the top.
+    // A pop-up from the column further from the slide opens past the other column.
+    '@media (max-height:819px){.lj-open .lj-tools{display:grid;grid-template-columns:auto auto}.lj-tools>.lj-sep{grid-column:1/-1}' +
+    '.lj-bar:not(.lj-right) .lj-tools>.lj-far>.lj-pop{left:calc(200% + 22px)}.lj-right .lj-tools>.lj-wrap:not(.lj-far)>.lj-pop{right:calc(200% + 22px)}' +
+    '.lj-more{bottom:-150px!important;max-height:calc(100vh - 16px);overflow-y:auto}}' + // the ⋯ menu is tall: start it near the bottom of the screen
     '.lj-seg{display:flex;padding:3px;border-radius:12px;background:#eef1f5}' +
     '.lj-seg button{flex:1;height:38px;border:0;border-radius:9px;background:transparent;color:inherit;font-size:15px;cursor:pointer}' +
     '.lj-seg button.lj-on{background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);font-weight:600}' +
@@ -778,7 +784,10 @@
     var g = lives.get(e.pointerId);
     if (!g) return;
     lives.delete(e.pointerId);
-    if (g.s) commit(g.ink, g.ink.items.concat([g.s]));
+    if (g.s) {
+      commit(g.ink, g.ink.items.concat([g.s]));
+      if (tidy && g.s.t === 'pen' && e.type === 'pointerup') tidyUp(g);
+    }
     else if (g.kind === 'shape') shapeDone(g);
     else if (g.kind === 'lasso') selectLasso(g);
     else if (g.ink.items !== g.before) { // eraser, move, resize: one undo step for the whole gesture
@@ -1073,6 +1082,260 @@
     }
   }
 
+  // ---------- Tidy shapes ----------
+  // While this is switched on, a shape sketched with the pen turns into a neat one when the finger lifts: triangles,
+  // squares, rectangles and other four-sided shapes, regular polygons with five to eight sides, circles and ovals.
+  // Anything else stays as it was drawn. Undo brings the sketch back.
+  // How it works: the sketch is closed up and evenly spaced, then the best straight-sided outline with 3, 4 … 8 sides
+  // and the best oval are fitted to it. The closest fit wins, with a small penalty for each extra side.
+  var TIDY_MIN = 70;        // stage px on screen: anything smaller is taken as writing
+  var TIDY_FIT = 0.034;     // the furthest a sketch may be from its neat shape (average, as a share of its size)
+  var TIDY_SIDE = 0.0012;   // the penalty for each side after the third
+  var TIDY_EVEN = 0.2;      // for five sides and up, how much being regular counts towards the fit
+  var TIDY_GAP = 0.13;      // the biggest gap left in the outline, as a share of its length
+  var TIDY_WAIT = 3000;     // ms: strokes this close together can make one shape between them
+  var tidy = false, tidyRun = []; // tidyRun: [{ s: stroke, at: time }] recent pen strokes that may be sides of one shape
+
+  function pairs(p) { var o = []; for (var i = 0; i < p.length; i += 2) o.push([p[i], p[i + 1]]); return o; }
+  function dist(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1]); }
+  function pathLen(q) { var l = 0; for (var i = 1; i < q.length; i++) l += dist(q[i - 1], q[i]); return l; }
+  function spin(q, c, a) { // turn the point q by a radians around c
+    var x = q[0] - c[0], y = q[1] - c[1];
+    return [c[0] + x * Math.cos(a) - y * Math.sin(a), c[1] + x * Math.sin(a) + y * Math.cos(a)];
+  }
+  function near(a, step, within) { // a, moved to the nearest multiple of step if it is that close (radians)
+    var n = Math.round(a / step) * step;
+    return Math.abs(a - n) <= within ? n : a;
+  }
+  function even(q, n) { // n points evenly spaced round the closed outline q
+    q = q.concat([q[0]]);
+    var gap = pathLen(q) / n, out = [], left = 0;
+    for (var i = 1; i < q.length && out.length < n; i++) {
+      var d = dist(q[i - 1], q[i]);
+      while (d > 0 && left <= d && out.length < n) {
+        out.push([q[i - 1][0] + (q[i][0] - q[i - 1][0]) * left / d, q[i - 1][1] + (q[i][1] - q[i - 1][1]) * left / d]);
+        left += gap;
+      }
+      left -= d;
+    }
+    while (out.length < n) out.push(q[0]);
+    return out;
+  }
+  // Drops the ends that run past each other where the outline closes. Null if it doesn't close.
+  function closeUp(q) {
+    var len = pathLen(q), at = 0, ends = q.map(function (p, i) { return i ? at += dist(q[i - 1], p) : 0; });
+    var best = Infinity, from = 0, to = 0;
+    for (var i = 0; i < q.length && ends[i] <= len * 0.12; i++) {
+      for (var j = q.length - 1; j > i && ends[j] >= len * 0.88; j--) {
+        var d = dist(q[i], q[j]) + (ends[i] + len - ends[j]) * 0.15; // prefer keeping more of the sketch
+        if (d < best) { best = d; from = i; to = j; }
+      }
+    }
+    return dist(q[from], q[to]) <= len * TIDY_GAP ? q.slice(from, to + 1) : null;
+  }
+
+  // The best outline with 3 to 8 straight sides: [{ n, err, v: corners }]. Every way of splitting the points into n runs
+  // is compared, each run is given its best straight line, and the corners are where neighbouring lines cross.
+  function fitSides(q) {
+    var N = q.length, sum = [[0, 0, 0, 0, 0]], i, n;
+    for (i = 0; i < 2 * N; i++) {
+      var x = q[i % N][0], y = q[i % N][1], s = sum[i];
+      sum.push([s[0] + x, s[1] + y, s[2] + x * x, s[3] + y * y, s[4] + x * y]);
+    }
+    function run(a, b) { // the line through points a … b − 1
+      var m = b - a, u = sum[a], w = sum[b], mx = (w[0] - u[0]) / m, my = (w[1] - u[1]) / m;
+      var xx = (w[2] - u[2]) - m * mx * mx, yy = (w[3] - u[3]) - m * my * my, xy = (w[4] - u[4]) - m * mx * my;
+      return { x: mx, y: my, a: Math.atan2(2 * xy, xx - yy) / 2,
+               err: Math.max(0, (xx + yy - Math.sqrt((xx - yy) * (xx - yy) + 4 * xy * xy)) / 2) };
+    }
+    var cost = [], best = {};
+    for (i = 0; i < N; i++) { cost.push([]); for (var m = 3; m < N; m++) cost[i][m] = run(i, i + m).err; }
+    for (var s0 = 0; s0 < N / 3 + 2; s0++) { // the first corner is somewhere in the first third
+      var row = [0], back = [];
+      for (i = 1; i <= N; i++) row.push(Infinity);
+      for (n = 1; n <= 8; n++) {
+        var nxt = [], bk = [];
+        for (i = 0; i <= N; i++) {
+          nxt[i] = Infinity;
+          for (var k = 0; k <= i - 3; k++) {
+            if (row[k] === Infinity || i - k >= N) continue;
+            var c = row[k] + cost[(s0 + k) % N][i - k];
+            if (c < nxt[i]) { nxt[i] = c; bk[i] = k; }
+          }
+        }
+        back.push(bk);
+        row = nxt;
+        if (n >= 3 && (!best[n] || row[N] < best[n].e)) {
+          var cuts = [], e = N;
+          for (var r = n - 1; r >= 0; r--) { e = back[r][e]; cuts.unshift(s0 + e); }
+          best[n] = { e: row[N], cuts: cuts };
+        }
+      }
+    }
+    var out = [];
+    for (n = 3; n <= 8; n++) {
+      var cu = best[n].cuts;
+      if (best[n].e === Infinity) continue;
+      var lines = cu.map(function (a, i) { return run(a, i + 1 < cu.length ? cu[i + 1] : cu[0] + N); });
+      var v = lines.map(function (l, i) { // where this line meets the one before
+        var o = lines[(i + lines.length - 1) % lines.length], d = Math.sin(l.a - o.a);
+        if (Math.abs(d) < 0.2) return null;
+        var t = ((o.x - l.x) * Math.sin(o.a) - (o.y - l.y) * Math.cos(o.a)) / -d;
+        return [l.x + t * Math.cos(l.a), l.y + t * Math.sin(l.a)];
+      });
+      if (v.indexOf(null) < 0) out.push({ n: n, err: Math.sqrt(best[n].e / N), v: v });
+    }
+    return out;
+  }
+  function fitOval(q) { // from the outline's area, middle and spread
+    var A = 0, cx = 0, cy = 0, xx = 0, yy = 0, xy = 0, o = q[0];
+    q.forEach(function (p, i) {
+      var r = q[(i + 1) % q.length], ax = p[0] - o[0], ay = p[1] - o[1], bx = r[0] - o[0], by = r[1] - o[1], k = ax * by - bx * ay;
+      A += k / 2; cx += (ax + bx) * k / 6; cy += (ay + by) * k / 6;
+      xx += (ax * ax + ax * bx + bx * bx) * k / 12; yy += (ay * ay + ay * by + by * by) * k / 12;
+      xy += (ax * by + 2 * ax * ay + 2 * bx * by + bx * ay) * k / 24;
+    });
+    if (!A) return null;
+    cx /= A; cy /= A;
+    xx = xx / A - cx * cx; yy = yy / A - cy * cy; xy = xy / A - cx * cy;
+    var h = Math.sqrt((xx - yy) * (xx - yy) + 4 * xy * xy), a = 2 * Math.sqrt((xx + yy + h) / 2), b = 2 * Math.sqrt(Math.max(0, (xx + yy - h) / 2));
+    var ang = Math.atan2(2 * xy, xx - yy) / 2, c = [cx + o[0], cy + o[1]], e = 0;
+    if (!(b > 0)) return null;
+    q.forEach(function (p) {
+      var t = spin(p, c, -ang), m = Math.hypot((t[0] - c[0]) / a, (t[1] - c[1]) / b), d = dist(p, c);
+      e += m ? Math.pow(d - d / m, 2) : a * a;
+    });
+    return { err: Math.sqrt(e / q.length), c: c, a: a, b: b, ang: ang };
+  }
+
+  function angleAt(v, i) { // the inside angle at corner i, degrees; past 180 where the outline turns inwards
+    var n = v.length, p = v[(i + n - 1) % n], q = v[i], r = v[(i + 1) % n], turn = 0;
+    v.forEach(function (a, k) { var b = v[(k + 1) % n]; turn += a[0] * b[1] - b[0] * a[1]; });
+    var d = (Math.atan2(p[1] - q[1], p[0] - q[0]) - Math.atan2(r[1] - q[1], r[0] - q[0])) * 180 / Math.PI * (turn > 0 ? 1 : -1);
+    return (d + 720) % 360;
+  }
+  function middle(v) {
+    return [v.reduce(function (t, p) { return t + p[0]; }, 0) / v.length, v.reduce(function (t, p) { return t + p[1]; }, 0) / v.length];
+  }
+  // Neat corners for the fitted ones, or null if it isn't a shape worth tidying.
+  function neatCorners(v) {
+    var n = v.length, D = Math.PI / 180, c = middle(v), ang = v.map(function (p, i) { return angleAt(v, i); });
+    var side = v.map(function (p, i) { return dist(p, v[(i + 1) % n]); });
+    var lo = Math.min.apply(null, ang), hi = Math.max.apply(null, ang);
+    if (Math.min.apply(null, side) < Math.max.apply(null, side) * 0.12) return null;
+    if (n === 3) return lo < 15 || hi > 150 ? null : neatTriangle(v, c);
+    if (n === 4) {
+      if (lo < 64 || hi > 116) return lo < 35 || hi > 145 ? null : v; // a diamond, trapezium …: straight sides as drawn
+      // Rectangle: the average direction of the sides, level or at 45° if close; square if the sides nearly match.
+      var sx = 0, sy = 0;
+      v.forEach(function (p, i) {
+        var r = v[(i + 1) % 4], t = 4 * Math.atan2(r[1] - p[1], r[0] - p[0]);
+        sx += side[i] * Math.cos(t); sy += side[i] * Math.sin(t);
+      });
+      var a = near(near(Math.atan2(sy, sx) / 4, Math.PI / 2, 12 * D), Math.PI / 4, 6 * D), w = 0, h = 0;
+      v.forEach(function (p) { var t = spin(p, c, -a); w += Math.abs(t[0] - c[0]) / 4; h += Math.abs(t[1] - c[1]) / 4; });
+      if (Math.min(w, h) / Math.max(w, h) > 0.86) w = h = (w + h) / 2;
+      return [[-w, -h], [w, -h], [w, h], [-w, h]].map(function (p) { return spin([c[0] + p[0], c[1] + p[1]], c, a); });
+    }
+    // Five to eight sides: made regular, if it was roughly regular to begin with
+    var want = 180 - 360 / n, r = 0, tx = 0, ty = 0;
+    if (lo < want - 32 || hi > want + 32 || Math.min.apply(null, side) < Math.max.apply(null, side) * 0.42) return null;
+    v.forEach(function (p) {
+      var t = n * Math.atan2(p[1] - c[1], p[0] - c[0]);
+      r += dist(p, c) / n; tx += Math.cos(t); ty += Math.sin(t);
+    });
+    var step = 2 * Math.PI / n, level = Math.PI / 2 - step / 2; // level: a flat side along the bottom
+    var a0 = level + near(Math.atan2(ty, tx) / n - level, step, 10 * D), out = [];
+    for (var i = 0; i < n; i++) out.push([c[0] + r * Math.cos(a0 + i * step), c[1] + r * Math.sin(a0 + i * step)]);
+    return out;
+  }
+  function neatTriangle(v, c) {
+    // Turn it so the side closest to level is exactly level, then even up a nearly central or upright third corner.
+    var D = Math.PI / 180, best = null;
+    v.forEach(function (p, i) {
+      var q = v[(i + 1) % 3], a = Math.atan2(q[1] - p[1], q[0] - p[0]), off = a - Math.round(a / Math.PI) * Math.PI;
+      if (!best || Math.abs(off) < Math.abs(best.off)) best = { i: i, off: off };
+    });
+    if (Math.abs(best.off) > 12 * D) return v;
+    v = v.map(function (p) { return spin(p, c, -best.off); });
+    var p = v[best.i], q = v[(best.i + 1) % 3], t = v[(best.i + 2) % 3];
+    if (p[0] > q[0]) { var swap = p; p = q; q = swap; }
+    var w = q[0] - p[0], y = (p[1] + q[1]) / 2, mid = (p[0] + q[0]) / 2, h = Math.abs(t[1] - y), x = t[0];
+    if (Math.abs(x - mid) < w * 0.1) {
+      x = mid;
+      if (Math.abs(h / w - 0.866) < 0.1) h = w * 0.866; // all three sides equal
+    } else if (Math.abs(x - p[0]) < w * 0.1) x = p[0];
+    else if (Math.abs(x - q[0]) < w * 0.1) x = q[0];
+    return [[p[0], y], [x, y + (t[1] < y ? -h : h)], [q[0], y]];
+  }
+
+  // The neat version of the sketch q ([[x, y], …]) as a list of points, or null to leave it as it is.
+  function neatShape(q, z) {
+    if (q.length < 8) return null;
+    q = closeUp(q);
+    if (!q) return null;
+    q = even(q, 64);
+    var xs = q.map(function (p) { return p[0]; }), ys = q.map(function (p) { return p[1]; });
+    var wd = Math.max.apply(null, xs) - Math.min.apply(null, xs), ht = Math.max.apply(null, ys) - Math.min.apply(null, ys);
+    var big = Math.max(wd, ht);
+    if (big < TIDY_MIN / z || Math.min(wd, ht) < big * 0.12) return null;
+    var oval = fitOval(q), best = oval && oval.b / oval.a > 0.3 ? { score: oval.err / big, err: oval.err / big, oval: oval } : null;
+    fitSides(q).forEach(function (f) {
+      var err = f.err / big, extra = TIDY_SIDE * (f.n - 3);
+      if (best && err + extra >= best.score) return;
+      var v = neatCorners(f.v);
+      if (!v) return;
+      if (f.n > 4) { // an oval can be split into six sides too, but it is nowhere near a regular hexagon
+        var off = 0;
+        q.forEach(function (p) {
+          off += Math.pow(Math.min.apply(null, v.map(function (a, i) { var b = v[(i + 1) % f.n]; return segDist(p[0], p[1], a[0], a[1], b[0], b[1]); })), 2);
+        });
+        err = err * (1 - TIDY_EVEN) + Math.sqrt(off / q.length) / big * TIDY_EVEN;
+      }
+      var score = err + extra;
+      if (!best || score < best.score) best = { score: score, err: err, v: v };
+    });
+    if (!best || best.err > TIDY_FIT) return null;
+    if (best.v) return best.v.concat([best.v[0]]);
+    var a = oval.a, b = oval.b, t = near(oval.ang, Math.PI / 2, 0.25);
+    if (b / a > 0.8) { a = b = Math.sqrt(a * b); t = 0; }
+    return arcPts([], 0, 0, a, b, 0, 2 * Math.PI, 72).map(function (p) { return spin([oval.c[0] + p[0], oval.c[1] + p[1]], oval.c, t); });
+  }
+  // Joins strokes end to end into one outline. Null if they don't meet up.
+  function joinUp(strokes) {
+    var parts = strokes.map(function (s) { return pairs(s.p); }), path = parts.shift();
+    var gap = (pathLen(path) + parts.reduce(function (t, q) { return t + pathLen(q); }, 0)) * TIDY_GAP;
+    while (parts.length) {
+      var best = null;
+      parts.forEach(function (q, i) {
+        [[path[path.length - 1], q[0], 0, 0], [path[path.length - 1], q[q.length - 1], 0, 1],
+         [path[0], q[q.length - 1], 1, 0], [path[0], q[0], 1, 1]].forEach(function (o) {
+          var d = dist(o[0], o[1]);
+          if (!best || d < best.d) best = { d: d, i: i, first: o[2], flip: o[3] };
+        });
+      });
+      if (best.d > gap) return null;
+      var q = parts.splice(best.i, 1)[0];
+      if (best.flip) q.reverse();
+      path = best.first ? q.concat(path) : path.concat(q);
+    }
+    return path;
+  }
+  // Called when a pen stroke s has just been added: swaps it, or it and the few before it, for the neat shape.
+  function tidyUp(g) {
+    var now = Date.now(), items = g.ink.items, last = tidyRun[tidyRun.length - 1], z = viewOf(g.slide).z;
+    if (group || (last && now - last.at > TIDY_WAIT)) tidyRun = []; // with several people drawing, strokes are never joined
+    tidyRun = tidyRun.filter(function (r) { return items.indexOf(r.s) >= 0; }).slice(-7);
+    tidyRun.push({ s: g.s, at: now });
+    for (var k = 1; k <= tidyRun.length; k++) {
+      var used = tidyRun.slice(-k).map(function (r) { return r.s; }), path = joinUp(used), pts = path && neatShape(path, z);
+      if (!pts) continue;
+      tidyRun = [];
+      commit(g.ink, items.filter(function (it) { return used.indexOf(it) < 0; }).concat([{ t: 'pen', c: g.s.c, w: g.s.w, st: 1, p: flat(pts) }]));
+      return;
+    }
+  }
+
   // ---------- Toolbar ----------
   // 24×24 line icons, drawn in the button's text colour.
   var ICONS = {
@@ -1095,6 +1358,7 @@
     newboard: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M12 8v8M8 12h8"/>',
     delboard: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9l6 6M15 9l-6 6"/>',
     flip: '<path d="M7 7h12l-3-3M17 17H5l3 3"/>',
+    tidy: '<path d="M10.5 9.5H21V20H10.5z"/><path d="M7 15.5c-2.5-.6-4.5-2.8-4-5.5C3.5 6 6 3.5 9.5 3c2.8-.4 5 1 6 3" stroke-dasharray="2.5 3"/>',
     // Shapes tool: one icon per shape (the button shows the one chosen).
     line: '<path d="M5 19L19 5"/>',
     arrow: '<path d="M5 19L19 5M10 5h9v9"/>',
@@ -1146,6 +1410,7 @@
             }).join('');
           }).join('') +
         '</div></div>' +
+      b('data-act="tidy"', 'Tidy shapes: turns shapes you sketch with the pen into neat ones', icon('tidy')) +
       '<div class="lj-wrap">' + b('data-tool="eraser"', 'Eraser (tap again for part or whole stroke)', ERASER) +
         '<div class="lj-pop lj-menu" style="width:250px">' +
           '<div class="lj-sub"><h4>Size</h4><div class="lj-row">' + ERASE_SIZES.map(function (r, i) {
@@ -1197,6 +1462,7 @@
       b('data-act="timerclose"', 'Close the timer', icon('close')) + '</div>';
   document.body.appendChild(bar);
   function $(s) { return bar.querySelector(s); }
+  ['pen', 'text'].forEach(function (t) { $('[data-tool="' + t + '"]').parentNode.classList.add('lj-far'); }); // left column when there are two
   var prev = $('[data-go="-1"]'), next = $('[data-go="1"]'), menu = $('.lj-more'), fab = $('[data-act="toggle"]');
   var pops = Array.prototype.slice.call(bar.querySelectorAll('.lj-pop'));
 
@@ -1284,6 +1550,12 @@
       case 'toggle': return setOpen(!bar.classList.contains('lj-open'));
       case 'undo': if (held) held = false; else undo(); return;
       case 'group': group = !group; return t.classList.toggle('lj-on', group);
+      case 'tidy': // it works on pen strokes, so switching it on picks up the pen
+        tidy = !tidy;
+        tidyRun = [];
+        if (tidy && tool !== 'pen') setTool('pen');
+        showPop(null);
+        return t.classList.toggle('lj-on', tidy);
       case 'more': return togglePop(menu);
       case 'clear': return clearSlide();
       case 'clearall': return clearAll();
